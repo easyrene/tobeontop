@@ -2,6 +2,7 @@ package com.simplebit.be_on_top
 
 import SatelliteHelper
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.Intent
 import android.hardware.Sensor
 import android.hardware.SensorManager
@@ -13,6 +14,7 @@ import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import android.os.PowerManager
 import android.provider.Settings
@@ -20,6 +22,7 @@ import android.provider.OpenableColumns
 import com.simplebit.be_on_top.mock.GPXParser
 import com.simplebit.be_on_top.movement.ActivityType
 import com.simplebit.be_on_top.movement.MovementCalculator
+import com.simplebit.be_on_top.location.ActivityModel
 import java.io.ByteArrayOutputStream
 
 
@@ -98,12 +101,16 @@ class MainActivity : FlutterActivity() {
         GPSFusionForegroundServiceEnergySaver.listener = object : GPSFusionForegroundServiceEnergySaver.FusionUpdateListener {
             override fun onFusionUpdate(
                 id: Long, lat: Double, lon: Double, timestampMs: Long, speedMps: Double,
-                yawRadians: Double, horizontalAccuracyMeters: Float, altitudeMeters: Double,
+                yawRadians: Double, horizontalAccuracyMeters: Float, altitudeMeters: Double?,
                 heading: Float,
                 originalGpsLatitude: Double?, originalGpsLongitude: Double?,
                 originalGpsSpeedMps: Float?, originalGpsBearingRadians: Double?,
                 originalGpsAccuracyMeters: Float?, originalGpsAltitudeMeters: Double?,
-                isGpsUpdate: Boolean
+                gpsMeasurementElapsedMs: Long?,
+                gpsReplayRunId: Long?,
+                isGpsUpdate: Boolean,
+                altitudeEpoch: Int,
+                isMock: Boolean
             ) {
                 sink.success(sanitizeForFlutter(mapOf(
                     "id" to id,
@@ -121,6 +128,10 @@ class MainActivity : FlutterActivity() {
                     "originalGpsBearingRadians" to originalGpsBearingRadians,
                     "originalGpsAccuracyMeters" to originalGpsAccuracyMeters,
                     "originalGpsAltitudeMeters" to originalGpsAltitudeMeters,
+                    "gpsMeasurementElapsedMs" to gpsMeasurementElapsedMs,
+                    "gpsReplayRunId" to gpsReplayRunId,
+                    "altitudeEpoch" to altitudeEpoch,
+                    "isMock" to isMock,
                     "isGpsUpdate" to isGpsUpdate,
                     "totalSat" to satelliteHelper.total,
                     "used" to satelliteHelper.used
@@ -156,24 +167,43 @@ class MainActivity : FlutterActivity() {
         )
     }
 
-    private fun startMockGpx(result: MethodChannel.Result) {
+    private fun startMockGpx(call: MethodCall, result: MethodChannel.Result) {
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+            result.error("MOCK_DISABLED", "GPX replay is only available in debug builds.", null)
+            return
+        }
+        val model = ActivityModel.values().firstOrNull { it.name == call.argument<String>("activityModel") }
+        if (model == null) {
+            result.error("MOCK_PROFILE", "A valid activity model is required.", null)
+            return
+        }
+        val asset = call.argument<String>("asset")
+        val gpx = call.argument<ByteArray>("gpx")
+        if ((gpx == null && asset !in setOf("track1.gpx", "track2.gpx")) ||
+            (gpx != null && (asset != null || gpx.size > 16 * 1024 * 1024))
+        ) {
+            result.error("MOCK_SOURCE", "Select a bundled track or a GPX file up to 16 MiB.", null)
+            return
+        }
         Thread {
             val data = try {
-                assets.open("flutter_assets/assets/mock/track1.gpx").use {
+                val input = gpx?.inputStream() ?: assets.open("flutter_assets/assets/mock/$asset")
+                input.use {
                     GPXParser.parseGpx(it)
-                }
+                }.also { require(it.isNotEmpty()) { "The GPX contains no track or route points." } }
             } catch (error: Exception) {
                 mainHandler.post {
                     result.error("MOCK_GPX_FAILED", error.message, null)
                 }
                 return@Thread
             }
-            mainHandler.post { startMockWhenServiceReady(data, result, 0) }
+            mainHandler.post { startMockWhenServiceReady(data, model, result, 0) }
         }.start()
     }
 
     private fun startMockWhenServiceReady(
         data: DoubleArray,
+        model: ActivityModel,
         result: MethodChannel.Result,
         attempts: Int
     ) {
@@ -181,6 +211,7 @@ class MainActivity : FlutterActivity() {
         if (service != null) {
             service.startMock(
                 data = data,
+                model = model,
                 intervalMs = 0,
                 firstFixDelayMs = 500,
                 posNoiseMeters = 0.0,
@@ -205,7 +236,7 @@ class MainActivity : FlutterActivity() {
             return
         }
         mainHandler.postDelayed(
-            { startMockWhenServiceReady(data, result, attempts + 1) },
+            { startMockWhenServiceReady(data, model, result, attempts + 1) },
             50
         )
     }
@@ -290,7 +321,7 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "startMockGpx" -> {
-                        startMockGpx(result)
+                        startMockGpx(call, result)
                     }
                     "stopMockPlayback" -> {
                         GPSFusionForegroundServiceEnergySaver.instance?.stopMock()

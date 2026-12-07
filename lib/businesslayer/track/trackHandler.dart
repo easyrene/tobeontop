@@ -6,6 +6,7 @@ import 'package:be_on_top/domainlayer/routePoint.dart';
 import 'package:be_on_top/domainlayer/routeResult.dart';
 import 'package:be_on_top/domainlayer/routeStats.dart';
 import 'package:be_on_top/domainlayer/waypoint.dart';
+import 'package:be_on_top/state/map/appendOnlyList.dart';
 import 'package:be_on_top/state/map/trackingEngine.dart';
 import 'package:latlong2/latlong.dart';
 
@@ -36,11 +37,12 @@ class TrackHandler {
   }
 
   void addTrackPointStart(FusionUpdate point) {
-    recordedPoints.add(LatLng(point.lat, point.lon));
+    addTrackPoints([LatLng(point.lat, point.lon)]);
     _recordedRoutePoints.add(TrackingEngine.toRoutePoint(point));
   }
 
-  void addTrackPoints(List<LatLng> points) => recordedPoints.addAll(points);
+  void addTrackPoints(List<LatLng> points) =>
+      recordedPoints = appendTo(recordedPoints, points);
 
   void addTrackRoutePoints(List<RoutePoint> points) =>
       _recordedRoutePoints.addAll(points);

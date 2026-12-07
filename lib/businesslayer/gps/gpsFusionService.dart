@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:be_on_top/domainlayer/fustionUpdate.dart';
 import 'package:flutter/services.dart';
 
@@ -11,7 +12,12 @@ class GPSFusionService {
   Future<void> stopTracking() => _methodChannel.invokeMethod('stopTracking');
   Future<void> stopTrackingEnergySaving() => _methodChannel.invokeMethod('stopTrackingEnergySaving');
 
-  Future<int?> startMockGpx() => _methodChannel.invokeMethod<int>('startMockGpx');
+  Future<int?> startMockGpx(String activityModel, {String? asset, Uint8List? gpx}) =>
+      _methodChannel.invokeMethod<int>('startMockGpx', {
+        'activityModel': activityModel,
+        'asset': asset,
+        'gpx': gpx,
+      });
 
   Future<List<FusionUpdate>> getPendingUpdates() async {
     final updates = await _methodChannel.invokeListMethod<dynamic>(

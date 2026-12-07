@@ -119,7 +119,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             speedMps: Double,
             yawRadians: Double,
             horizontalAccuracyMeters: Float,
-            altitudeMeters: Double,
+            altitudeMeters: Double?,
             heading: Float,
             originalGpsLatitude: Double?,
             originalGpsLongitude: Double?,
@@ -127,7 +127,11 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             originalGpsBearingRadians: Double?,
             originalGpsAccuracyMeters: Float?,
             originalGpsAltitudeMeters: Double?,
-            isGpsUpdate: Boolean
+            gpsMeasurementElapsedMs: Long?,
+            gpsReplayRunId: Long?,
+            isGpsUpdate: Boolean,
+            altitudeEpoch: Int,
+            isMock: Boolean
         )
 
         /** Nur relevant, wenn [referenceTrail] gesetzt ist. */
@@ -149,6 +153,9 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
 
     private var fusionFilter: GPSImu3DFusionFilter? = null
     private var activityModel = ActivityModel.HIKING
+    private var mockActivityModel: ActivityModel? = null
+    private val trackingModel get() = mockActivityModel ?: activityModel
+    private var altitudeEpoch = 0
     private var energySaving = false
 
     // GPS
@@ -189,6 +196,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
     // Debug-Mock
     private val mockHandler = Handler(Looper.getMainLooper())
     @Volatile private var mockRunning = false
+    private var mockRunId = 0L
     private var mockOnDone: (() -> Unit)? = null
 
     // ---- Lebenszyklus -----------------------------------------------------
@@ -261,6 +269,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
     /** Setzt den kompletten Filter- und Sensorzustand zurück. */
     private fun resetFilterState() {
         fusionFilter = null
+        altitudeEpoch = 0
         lastFix = null
         recoveryCandidate = null
         latestGpsSpeedMps = 0.0
@@ -493,19 +502,20 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
      * gewählten Bezug nicht liefert: Dann lieber kein Höhen-Update als ein Bezugswechsel.
      */
     private fun altitudeOf(location: Location): Double? =
-        if (useMslAltitude) {
+        (if (useMslAltitude) {
             if (Build.VERSION.SDK_INT >= 34 && location.hasMslAltitude())
                 location.mslAltitudeMeters else null
         } else {
             if (location.hasAltitude()) location.altitude else null
-        }
+        })?.takeIf { it.isFinite() }
 
     /** Gemeldete vertikale Genauigkeit, leicht aufgeblasen (die Werte sind meist zu optimistisch). */
     private fun verticalAccuracyOf(location: Location): Double {
         val reported =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && location.hasVerticalAccuracy())
                 location.verticalAccuracyMeters.toDouble() else null
-        return reported?.let { (it * 1.5).coerceAtLeast(3.0) } ?: activityModel.altitudeNoiseMeters
+        return reported?.takeIf { it.isFinite() && it > 0 }
+            ?.let { (it * 1.5).coerceAtLeast(3.0) } ?: trackingModel.altitudeNoiseMeters
     }
 
     /** Gemeinsamer Pfad für echte GPS-Fixes und den Mock. */
@@ -515,7 +525,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             location.accuracy > MAX_GPS_ACCURACY_METERS ||
             (location.hasSpeed() &&
                 (!location.speed.isFinite() ||
-                    location.speed > activityModel.maxTravelSpeedMps))
+                    location.speed > trackingModel.maxTravelSpeedMps))
         ) {
             recoveryCandidate = null
             logRejectedGps("poor accuracy/speed", location)
@@ -545,6 +555,10 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
 
         val filter = existing
         val acceptedFix = lastFix
+        if (acceptedFix != null && location.elapsedRealtimeNanos <= acceptedFix.elapsedRealtimeNanos) {
+            logRejectedGps("non-increasing GPS measurement time", location)
+            return
+        }
 
         if (acceptedFix != null && !isPlausibleGpsMovement(acceptedFix, location)) {
             recoveryCandidate = null
@@ -590,7 +604,8 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             gpsBearingRad = if (location.hasBearing())
                 Math.toRadians(location.bearing.toDouble()) else null,
             horizontalAccuracyMeters = location.accuracy.toDouble(),
-            verticalAccuracyMeters = verticalAccuracyOf(location)
+            verticalAccuracyMeters = verticalAccuracyOf(location),
+            timestampNanos = location.elapsedRealtimeNanos
         )
         if (result !is GpsResult.Applied && result !is GpsResult.Reanchored) {
             logRejectedGps(result.toString(), location)
@@ -598,6 +613,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             return
         }
 
+        if (filter.altitudeReanchored) altitudeEpoch++
         lastFix = Location(location)
         latestGpsSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else 0.0
         publishUpdate(
@@ -621,7 +637,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             MAX_GPS_ACCURACY_ALLOWANCE_METERS
         )
         val maxDistance =
-            activityModel.maxTravelSpeedMps * elapsedSeconds + accuracyAllowance
+            trackingModel.maxTravelSpeedMps * elapsedSeconds + accuracyAllowance
         return previous.distanceTo(current).toDouble() <= maxDistance
     }
 
@@ -657,7 +673,9 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             originLat = first.latitude,
             originLon = first.longitude,
             initialAltitude = altitude,
-            activityModel = activityModel
+            activityModel = trackingModel,
+            initialAltitudeTimestampNanos = first.elapsedRealtimeNanos,
+            initialAltitudeAccuracyMeters = verticalAccuracyOf(first)
         )
     }
 
@@ -708,8 +726,11 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
         val gpsBearing = fix?.takeIf { it.hasBearing() }?.let { Math.toRadians(it.bearing.toDouble()) }
         val gpsAccuracy = fix?.accuracy
         val gpsAltitude = fix?.let { altitudeOf(it) }
+        // Nur der Versuch liest die echte monotone Messzeit, nicht den geglätteten Event-Zeitstempel.
+        val gpsMeasurementElapsedMs = if (isDebuggable) fix?.elapsedRealtimeNanos?.div(1_000_000L) else null
+        val gpsReplayRunId = mockRunId.takeIf { mockRunning }
         val accuracy = filter.horizontalAccuracyMeters.toFloat()
-        val altitude = filter.currentState.upMeters
+        val altitude = filter.currentState.upMeters.takeIf { filter.hasAltitude && it.isFinite() }
 
         val now = SystemClock.elapsedRealtime()
         if (!mockRunning && now - lastNotifyMs >= NOTIFY_INTERVAL_MS) {
@@ -727,7 +748,11 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
                 originalGpsLatitude = gpsLat, originalGpsLongitude = gpsLon,
                 originalGpsSpeedMps = gpsSpeed, originalGpsBearingRadians = gpsBearing,
                 originalGpsAccuracyMeters = gpsAccuracy, originalGpsAltitudeMeters = gpsAltitude,
-                isGpsUpdate = isGpsUpdate
+                gpsMeasurementElapsedMs = gpsMeasurementElapsedMs,
+                gpsReplayRunId = gpsReplayRunId,
+                isGpsUpdate = isGpsUpdate,
+                altitudeEpoch = altitudeEpoch,
+                isMock = mockRunning
             )
             // Weiches Snapping nur für die Kartendarstellung, der Filter bleibt unberührt
             referenceTrail?.let { trail ->
@@ -750,6 +775,10 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
                 "originalGpsBearingRadians" to gpsBearing,
                 "originalGpsAccuracyMeters" to gpsAccuracy,
                 "originalGpsAltitudeMeters" to gpsAltitude,
+                "gpsMeasurementElapsedMs" to gpsMeasurementElapsedMs,
+                "gpsReplayRunId" to gpsReplayRunId,
+                "altitudeEpoch" to altitudeEpoch,
+                "isMock" to mockRunning,
                 "isGpsUpdate" to true,
                 "inMotion" to inMotion,
                 "steps" to steps
@@ -771,6 +800,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
      */
     fun startMock(
         data: DoubleArray,
+        model: ActivityModel,
         intervalMs: Long,
         firstFixDelayMs: Long,
         posNoiseMeters: Double,
@@ -782,11 +812,10 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
 
         pauseRealSources()
         resetFilterState()
-        synchronized(lock) {
-            nextFusionUpdateId = 0
-            pendingFusionUpdates.clear()
-        }
+        mockActivityModel = model
         mockOnDone = onDone
+        // A/B-Versuche trennen auch dann, wenn kein Live-Fix zwischen zwei Replays liegt.
+        mockRunId = synchronized(lock) { nextFusionUpdateId + 1 }
         mockRunning = true
 
         val count = data.size / 4
@@ -817,7 +846,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
                 // IMU-Ersatz: Zeit im Filter fortschreiben, in Teilschritten < 1 s
                 val filter = fusionFilter
                 if (filter != null && dtMs > 0) {
-                    var remaining = dtMs / 1000.0
+                    var remaining = dtMs.coerceAtMost(120_000L) / 1000.0
                     while (remaining > 1e-6) {
                         val h = minOf(remaining, 0.2)
                         filter.predict(
@@ -848,7 +877,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
                 val loc = Location("mock")
                 loc.latitude = noisyLat
                 loc.longitude = noisyLon
-                loc.altitude = noisyAlt
+                if (noisyAlt.isFinite()) loc.altitude = noisyAlt
                 loc.accuracy = 5f
                 loc.speed = mockSpeed
                 if (!mockBearing.isNaN()) loc.bearing = mockBearing
@@ -871,6 +900,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
     private fun finishMock(restoreRealSources: Boolean) {
         val wasRunning = mockRunning
         mockRunning = false
+        mockActivityModel = null
         mockHandler.removeCallbacksAndMessages(null)
         val callback = mockOnDone
         mockOnDone = null
