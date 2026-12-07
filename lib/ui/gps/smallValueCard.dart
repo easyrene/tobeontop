@@ -1,6 +1,6 @@
 
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 class SmallValueCard extends StatelessWidget {
   const SmallValueCard({required this.label, required this.value});

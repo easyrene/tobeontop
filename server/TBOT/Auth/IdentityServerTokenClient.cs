@@ -93,9 +93,9 @@ public class IdentityServerTokenClient(HttpClient httpClient, IOptions<IdentityS
 
         return new TokenResult
         {
-            IsSuccess = response.IsSuccessStatusCode && !string.IsNullOrWhiteSpace(payload.AccessToken),
-            AccessToken = payload.AccessToken,
-            RefreshToken = payload.RefreshToken,
+            IsSuccess = response.IsSuccessStatusCode && !string.IsNullOrWhiteSpace(payload.Access_Token),
+            AccessToken = payload.Access_Token,
+            RefreshToken = payload.Refresh_Token,
             TokenType = payload.TokenType,
             ExpiresIn = payload.ExpiresIn,
             Scope = payload.Scope,
@@ -106,8 +106,8 @@ public class IdentityServerTokenClient(HttpClient httpClient, IOptions<IdentityS
 
     private sealed class TokenResponsePayload
     {
-        public string? AccessToken { get; set; }
-        public string? RefreshToken { get; set; }
+        public string? Access_Token { get; set; }
+        public string? Refresh_Token { get; set; }
         public string? TokenType { get; set; }
         public int ExpiresIn { get; set; }
         public string? Scope { get; set; }

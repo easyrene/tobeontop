@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:be_on_top/datalayer/httpRoutes.dart';
+import 'package:be_on_top/domainlayer/tokenSession.dart';
 import 'package:be_on_top/domainlayer/user.dart';
 import 'package:dio/dio.dart';
 
@@ -19,7 +20,7 @@ class InvalidCredentialsException extends AuthException {
 }
 
 class AuthRepository {
-  AuthRepository({Dio? dio})
+  AuthRepository({Dio? dio, Future<void> Function(User)? onUserUpdated})
     : _dio =
           dio ??
           Dio(
@@ -29,25 +30,35 @@ class AuthRepository {
               validateStatus: (status) =>
                   status != null && status >= 200 && status < 300,
             ),
-          ) {
+          ),
+      _onUserUpdated = onUserUpdated {
     _dio.interceptors.add(
       InterceptorsWrapper(onRequest: _onRequest, onError: _onError),
     );
   }
 
   final Dio _dio;
+  final Future<void> Function(User)? _onUserUpdated;
   final StreamController<String> _sessionExpiredController =
       StreamController<String>.broadcast();
-  _TokenSession? _session;
+  TokenSession? _session;
+  User? _user;
   String? _lastUsername;
   Future<void>? _refreshInProgress;
 
   Dio get authenticatedDio => _dio;
+  bool get isAuthenticated => _session != null;
   Stream<String> get sessionExpired => _sessionExpiredController.stream;
 
   void dispose() {
     _sessionExpiredController.close();
     _dio.close(force: true);
+  }
+
+  void logout() {
+    _session = null;
+    _user = null;
+    _lastUsername = null;
   }
 
   Future<User> login({
@@ -77,9 +88,27 @@ class AuthRepository {
     final tokens = _readTokenSession(response.data);
     _session = tokens;
     _lastUsername = username;
-    return User()
-      ..username = username
-      ..token = tokens.accessToken;
+    final user = User();
+    user.username = username;
+    user.token = tokens.accessToken;
+    user.expiresAt = tokens.expiresAt;
+    user.refreshToken = tokens.refreshToken;
+    user.tokenType = tokens.tokenType;
+    _user = user;
+    return user;
+  }
+
+  Future<User> restoreSession(User user) async {
+    final session = user.getTokenSession();
+    if (session == null) {
+      throw const AuthException('Bitte erneut anmelden.');
+    }
+
+    _session = session;
+    _user = user;
+    _lastUsername = user.username;
+    await _sessionWithValidAccessToken();
+    return user;
   }
 
   Future<void> register({
@@ -162,7 +191,7 @@ class AuthRepository {
     }
   }
 
-  Future<_TokenSession> _sessionWithValidAccessToken() async {
+  Future<TokenSession> _sessionWithValidAccessToken() async {
     var session = _session;
     if (session == null) {
       throw const AuthException('Bitte erneut anmelden.');
@@ -229,10 +258,23 @@ class AuthRepository {
       );
     }
 
-    _session = _readTokenSession(
+    final refreshedSession = _readTokenSession(
       response.data,
       fallbackRefreshToken: session.refreshToken,
     );
+    if (identical(_session, session)) {
+      _session = refreshedSession;
+      final user = _user;
+      if (user != null) {
+        user
+          ..token = refreshedSession.accessToken
+          ..refreshToken = refreshedSession.refreshToken
+          ..tokenType = refreshedSession.tokenType
+          ..expiresAt = refreshedSession.expiresAt;
+        final onUserUpdated = _onUserUpdated;
+        if (onUserUpdated != null) await onUserUpdated(user);
+      }
+    }
   }
 
   void _expireSession() {
@@ -243,10 +285,7 @@ class AuthRepository {
     }
   }
 
-  _TokenSession _readTokenSession(
-    dynamic data, {
-    String? fallbackRefreshToken,
-  }) {
+  TokenSession _readTokenSession(dynamic data, {String? fallbackRefreshToken}) {
     if (data is! Map) {
       throw const AuthException('Ungültige Token-Antwort vom Server.');
     }
@@ -266,7 +305,7 @@ class AuthRepository {
       );
     }
 
-    return _TokenSession(
+    return TokenSession(
       accessToken: accessToken,
       refreshToken: refreshToken,
       tokenType: tokenType is String && tokenType.isNotEmpty
@@ -327,18 +366,4 @@ class AuthRepository {
     }
     return fallback;
   }
-}
-
-class _TokenSession {
-  const _TokenSession({
-    required this.accessToken,
-    required this.refreshToken,
-    required this.tokenType,
-    required this.expiresAt,
-  });
-
-  final String accessToken;
-  final String refreshToken;
-  final String tokenType;
-  final DateTime expiresAt;
 }

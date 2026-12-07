@@ -1,7 +1,7 @@
 import 'package:be_on_top/state/map/mapNavigationState.dart';
 import 'package:be_on_top/ui/common/mapUiStyles.dart';
 import 'package:be_on_top/ui/common/satelliteInfoControl.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 class SignalCard extends StatelessWidget {
   const SignalCard({required this.state});

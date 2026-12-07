@@ -1,10 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 class About extends StatelessWidget {
   const About({super.key});
 
-  static int screenIndex = 20;
+  static int screenIndex = 8;
   static String route = '/about';
 
   Future<void> _openUrl(String url) async {

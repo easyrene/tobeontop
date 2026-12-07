@@ -19,8 +19,7 @@ public class LoginController(
         {
             return BadRequest(new { error = "username_and_password_required" });
         }
-
-        var user = await userStore.GetByUsernameAsync(request.Username, cancellationToken);
+        User user = await userStore.GetByUsernameAsync(request.Username, cancellationToken);
         if (user is null || user.IsBlocked || passwordHasher.VerifyHashedPassword(user, user.PasswordHash, request.Password) == PasswordVerificationResult.Failed)
         {
             return Unauthorized(new { error = "invalid_credentials" });

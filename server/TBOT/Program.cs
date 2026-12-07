@@ -7,6 +7,8 @@ using TBOT.Domain.Peaks;
 using TBOT.Domain.Tracks;
 using TBOT.Domain.Users;
 using TBOT.Infrastructure;
+using Serilog;
+using MongoDB.Driver;
 
 namespace TBOT
 {
@@ -15,6 +17,18 @@ namespace TBOT
         public static void Main(string[] args)
         {
             var builder = WebApplication.CreateBuilder(args);
+
+            var logPath = GetLogPath(builder.Configuration, "tbot-.log");
+            builder.Host.UseSerilog((context, _, loggerConfiguration) => loggerConfiguration
+                .ReadFrom.Configuration(context.Configuration)
+                .Enrich.FromLogContext()
+                .WriteTo.Console()
+                .WriteTo.File(
+                    logPath,
+                    rollingInterval: RollingInterval.Day,
+                    retainedFileCountLimit: 31,
+                    shared: true,
+                    flushToDiskInterval: TimeSpan.FromSeconds(1)));
 
             // Add services to the container.
 
@@ -30,10 +44,21 @@ namespace TBOT
             var mongoConnectionString = builder.Configuration.GetConnectionString("MongoDb")
                 ?? throw new InvalidOperationException("Die MongoDB-Verbindungszeichenfolge 'ConnectionStrings:MongoDb' fehlt.");
             var mongoDatabaseName = builder.Configuration["MongoDb:DatabaseName"] ?? "tbot";
+            builder.Services.AddSingleton<IMongoClient>(_ => new MongoClient(mongoConnectionString));
+            builder.Services.AddSingleton<IMongoDatabase>(serviceProvider =>
+                serviceProvider.GetRequiredService<IMongoClient>().GetDatabase(mongoDatabaseName));
             builder.Services.AddDbContext<MongoDbContext>(options =>
                 options.UseMongoDB(mongoConnectionString, mongoDatabaseName));
 
             builder.Services.Configure<IdentityServerOptions>(builder.Configuration.GetSection("IdentityServer"));
+            builder.Services.Configure<OverpassOptions>(builder.Configuration.GetSection("Overpass"));
+            builder.Services.AddHttpClient<IOverpassClient, OverpassClient>((serviceProvider, client) =>
+            {
+                var overpassOptions = serviceProvider
+                    .GetRequiredService<Microsoft.Extensions.Options.IOptions<OverpassOptions>>()
+                    .Value;
+                client.Timeout = TimeSpan.FromSeconds(Math.Max(1, overpassOptions.TimeoutSeconds));
+            });
             var identityServerSection = builder.Configuration.GetSection("IdentityServer");
             var authority = identityServerSection["Authority"] ?? string.Empty;
             var audience = identityServerSection["Audience"] ?? "api";
@@ -48,6 +73,7 @@ namespace TBOT
 
             builder.Services.AddHttpClient<IIdentityServerTokenClient, IdentityServerTokenClient>();
             builder.Services.AddScoped<IUserStore, MongoUserStore>();
+            builder.Services.AddScoped<IFriendRequestStore, MongoFriendRequestStore>();
             builder.Services.AddScoped<IPeakStore, MongoPeakStore>();
             builder.Services.AddScoped<ITrackStore, MongoTrackStore>();
             builder.Services.AddScoped<Microsoft.AspNetCore.Identity.IPasswordHasher<User>, Microsoft.AspNetCore.Identity.PasswordHasher<User>>();
@@ -87,6 +113,7 @@ namespace TBOT
             }
 
             app.UseHttpsRedirection();
+            app.UseSerilogRequestLogging();
             app.UseCors("AdminFrontend");
 
             app.UseAuthentication();
@@ -96,6 +123,19 @@ namespace TBOT
             app.MapControllers();
 
             app.Run();
+        }
+
+        private static string GetLogPath(IConfiguration configuration, string defaultFileName)
+        {
+            var configuredPath = configuration["Logging:File:Path"];
+            if (string.IsNullOrWhiteSpace(configuredPath))
+            {
+                return Path.Combine(AppContext.BaseDirectory, "logs", defaultFileName);
+            }
+
+            return Path.IsPathRooted(configuredPath)
+                ? configuredPath
+                : Path.Combine(AppContext.BaseDirectory, configuredPath);
         }
     }
 }

@@ -1,8 +1,9 @@
 import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:be_on_top/businesslayer/gps/GPSFusionService.dart';
+import 'package:be_on_top/businesslayer/gps/gpsFusionService.dart';
 import 'package:be_on_top/businesslayer/calculator.dart';
+import 'package:be_on_top/domainlayer/fustionUpdate.dart';
 import 'package:be_on_top/state/map/mapBloc.dart';
 import 'package:be_on_top/state/map/mapNavigationEvent.dart';
 import 'package:flutter_test/flutter_test.dart';

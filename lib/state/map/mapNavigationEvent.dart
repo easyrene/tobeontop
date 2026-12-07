@@ -1,8 +1,8 @@
-import 'package:be_on_top/businesslayer/gps/GPSFusionService.dart';
+import 'package:be_on_top/domainlayer/fustionUpdate.dart';
 import 'package:be_on_top/domainlayer/routePoint.dart';
 import 'package:be_on_top/domainlayer/routeStats.dart';
+import 'package:be_on_top/domainlayer/waypoint.dart';
 import 'package:equatable/equatable.dart';
-import 'package:flutter_map/flutter_map.dart' as fm;
 import 'package:geolocator/geolocator.dart';
 import 'package:be_on_top/domainlayer/routeResult.dart';
 import 'package:latlong2/latlong.dart';
@@ -16,11 +16,34 @@ abstract class MapEvent extends Equatable {
   List<Object?> get props => [];
 }
 
+class DownloadProgressUpdated extends MapEvent {
+  const DownloadProgressUpdated();
+}
+
+class DownloadFinished extends MapEvent {
+  const DownloadFinished();
+}
+
+class DownloadFailed extends MapEvent {
+  const DownloadFailed(this.message);
+  final String message;
+
+  @override
+  List<Object?> get props => [message];
+}
+
 class DownloadMapParts extends MapEvent {
-  const DownloadMapParts(this.minZoom, this.maxZoom, this.lat, this.long);
+  const DownloadMapParts(
+    this.minZoom,
+    this.maxZoom,
+    this.lat,
+    this.long, {
+    this.urlTemplate,
+  });
   final int minZoom;
   final int maxZoom;
   final double lat, long;
+  final String? urlTemplate;
 }
 
 class SelectActivityModel extends MapEvent {
@@ -43,12 +66,13 @@ class SwitchRecording extends MapEvent {
 }
 
 class SaveRecordedTrack extends MapEvent {
-  const SaveRecordedTrack(this.name);
+  const SaveRecordedTrack(this.name, {this.saveOnline = false});
 
   final String name;
+  final bool saveOnline;
 
   @override
-  List<Object?> get props => [name];
+  List<Object?> get props => [name, saveOnline];
 }
 
 class DiscardRecordedTrack extends MapEvent {
@@ -79,6 +103,8 @@ class StopGPSUpdate extends MapEvent {
 
 class Debug extends MapEvent {}
 
+class MapReady extends MapEvent {}
+
 class GPSPositionChanged extends MapEvent {
   const GPSPositionChanged(this.position);
   final Position position;
@@ -95,10 +121,16 @@ class ResetState extends MapEvent {
 }
 
 class AddMissing extends MapEvent {
-  const AddMissing(this.points, this.recPoints, this.routeStats);
+  const AddMissing(
+    this.points,
+    this.recPoints,
+    this.routeStats,
+    this.remainingLoadedRoutePoints,
+  );
   final List<RoutePoint> points;
   final List<LatLng> recPoints;
   final RouteStats routeStats;
+  final List<RoutePoint> remainingLoadedRoutePoints;
 }
 
 class PositionUpdate extends MapEvent {
@@ -112,6 +144,36 @@ class PositionUpdate extends MapEvent {
 class MovingUpdate extends MapEvent {
   const MovingUpdate(this.moving);
   final bool moving;
+}
+
+class RouteWaypointsVisibilityChanged extends MapEvent {
+  const RouteWaypointsVisibilityChanged(this.visible);
+  final bool visible;
+
+  @override
+  List<Object?> get props => [visible];
+}
+
+class WaypointSelected extends MapEvent {
+  const WaypointSelected(this.waypoint);
+
+  final Waypoint waypoint;
+
+  @override
+  List<Object?> get props => [waypoint];
+}
+
+class WaypointInfoOverlayDismissed extends MapEvent {
+  const WaypointInfoOverlayDismissed();
+}
+
+class WaypointPhotoNavigationRequested extends MapEvent {
+  const WaypointPhotoNavigationRequested(this.direction);
+
+  final int direction;
+
+  @override
+  List<Object?> get props => [direction];
 }
 
 /// Kicks off loading of the mapsforge map model. Tries the offline

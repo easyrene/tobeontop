@@ -1,7 +1,7 @@
 import 'package:be_on_top/state/map/mapBloc.dart';
 import 'package:be_on_top/state/map/mapNavigationEvent.dart';
 import 'package:be_on_top/state/map/mapNavigationState.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
@@ -11,16 +11,17 @@ import 'mapsforgeMapView.dart';
 
 class MapPage extends StatelessWidget {
 
-  static int screenIndex = 1;
+  static int screenIndex = 0;
 
   @override
   Widget build(BuildContext context) {
     return BlocListener<MapBloc, MapNavigationState>(
         listener: (context, state) {
-          if (!state.gpsAvailable) {
+          /*if (!state.gpsAvailable) {
             context.read<MapBloc>().add(CheckGPSAvailable());
           }
-          else if (state.gpsAvailable && state.status != MapStatus.tracking) {
+          else*/
+            if (state.gpsAvailable && state.status != MapStatus.tracking) {
             context.read<MapBloc>().add(StartGPSUpdate());
           }
         }, child:
@@ -65,8 +66,6 @@ class MapPage extends StatelessWidget {
                       return state.engine == MapEngine.flutterMap
                           ? FlutterMapView()
                           : MapsforgeMapView(
-                        // TODO: echten Pfad zu deiner .map-Datei einsetzen,
-                        // z. B. über getApplicationDocumentsDirectory().
                         offlineMapFilePath:
                         '/pfad/zu/deiner/data/deine-region.map',
                       );

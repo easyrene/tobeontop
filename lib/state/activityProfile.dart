@@ -1,5 +1,3 @@
-import 'package:be_on_top/state/map/mapBloc.dart';
-
 import 'map/mapNavigationState.dart';
 
 class ActivityProfile {
@@ -10,6 +8,7 @@ class ActivityProfile {
     required this.altMedianWindow,
     required this.demHysteresisMeters,
     required this.demMedianWindow,
+    required this.maxVerticalSpeedMps,
   });
 
   /// GPS-Geschwindigkeit, ab der "in Bewegung" gilt (Höhe und Distanz zählen erst dann).
@@ -27,6 +26,9 @@ class ActivityProfile {
   final double demHysteresisMeters;
   final int demMedianWindow;
 
+  /// Maximale Höhenänderung pro Sekunde für Plausibilitätsprüfungen.
+  final double maxVerticalSpeedMps;
+
   static const hiking = ActivityProfile(
     movingSpeedMps: 0.5,
     minMoveMeters: 3.0,
@@ -34,6 +36,7 @@ class ActivityProfile {
     altMedianWindow: 45,
     demHysteresisMeters: 2.0,
     demMedianWindow: 5,
+    maxVerticalSpeedMps: 2.5,
   );
   static const running = ActivityProfile(
     movingSpeedMps: 1.0,
@@ -42,6 +45,7 @@ class ActivityProfile {
     altMedianWindow: 45,
     demHysteresisMeters: 2.0,
     demMedianWindow: 5,
+    maxVerticalSpeedMps: 3.0,
   );
   static const cycling = ActivityProfile(
     movingSpeedMps: 0.8,
@@ -50,6 +54,7 @@ class ActivityProfile {
     altMedianWindow: 45,
     demHysteresisMeters: 2.0,
     demMedianWindow: 5,
+    maxVerticalSpeedMps: 4.0,
   );
   static const mountainBiking = ActivityProfile(
     movingSpeedMps: 0.8,
@@ -58,6 +63,7 @@ class ActivityProfile {
     altMedianWindow: 45,
     demHysteresisMeters: 2.5,
     demMedianWindow: 5,
+    maxVerticalSpeedMps: 5.0,
   );
   static const climbing = ActivityProfile(
     movingSpeedMps: 0.2,
@@ -66,6 +72,7 @@ class ActivityProfile {
     altMedianWindow: 15,
     demHysteresisMeters: 1.5,
     demMedianWindow: 3,
+    maxVerticalSpeedMps: 3.0,
   );
 
   static ActivityProfile of(ActivityModel model) => switch (model) {

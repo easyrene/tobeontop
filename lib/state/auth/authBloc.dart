@@ -1,81 +1,21 @@
 import 'dart:async';
 
+import 'package:be_on_top/businesslayer/businessRepository.dart';
+import 'package:be_on_top/businesslayer/userService.dart';
 import 'package:be_on_top/datalayer/authRepository.dart';
-import 'package:equatable/equatable.dart';
+import 'package:be_on_top/domainlayer/user.dart';
+import 'package:be_on_top/state/auth/authEvent.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'authState.dart';
 
-// ───────────────────────── Events ─────────────────────────
-
-sealed class AuthEvent extends Equatable {
-  const AuthEvent();
-
-  @override
-  List<Object?> get props => const [];
-}
-
-/// "Anmelden" wurde gedrückt: Button-Bereich wird zum Login-Formular.
-final class AuthLoginFormOpened extends AuthEvent {
-  const AuthLoginFormOpened();
-}
-
-/// "Zurück" wurde gedrückt: zurück zu den zwei Buttons.
-final class AuthLoginFormClosed extends AuthEvent {
-  const AuthLoginFormClosed();
-}
-
-/// "Registrieren" wurde gedrückt: Registrierungsformular öffnen.
-final class AuthRegisterFormOpened extends AuthEvent {
-  const AuthRegisterFormOpened();
-}
-
-/// "Abschicken" wurde gedrückt.
-final class AuthLoginSubmitted extends AuthEvent {
-  const AuthLoginSubmitted({required this.username, required this.password});
-
-  final String username;
-  final String password;
-
-  @override
-  List<Object?> get props => [username, password];
-}
-
-final class AuthRegistrationSubmitted extends AuthEvent {
-  const AuthRegistrationSubmitted({
-    required this.username,
-    required this.email,
-    required this.password,
-  });
-
-  final String username;
-  final String email;
-  final String password;
-
-  @override
-  List<Object?> get props => [username, email, password];
-}
-
-final class AuthSessionExpired extends AuthEvent {
-  const AuthSessionExpired(this.username);
-
-  final String username;
-
-  @override
-  List<Object?> get props => [username];
-}
-
-/// "Weiter ohne" wurde gedrückt.
-final class AuthGuestContinued extends AuthEvent {
-  const AuthGuestContinued();
-}
-
-/// Abmelden (z. B. aus dem Drawer): zurück in den Ausgangszustand.
-final class AuthLoggedOut extends AuthEvent {
-  const AuthLoggedOut();
-}
-
 class AuthBloc extends Bloc<AuthEvent, AuthState> {
-  AuthBloc(this._repository) : super(const AuthState()) {
+  AuthBloc(
+    this._repository, {
+    Future<void> Function(User)? saveUser,
+    Future<void> Function()? deleteUser,
+  }) : _saveUser = saveUser ?? BusinessRepository.get().saveUser,
+       _deleteUser = deleteUser ?? BusinessRepository.get().deleteUser,
+       super(const AuthState()) {
     on<AuthLoginFormOpened>(
       (event, emit) => emit(const AuthState(status: AuthStatus.formVisible)),
     );
@@ -88,7 +28,17 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     on<AuthGuestContinued>(
       (event, emit) => emit(const AuthState(status: AuthStatus.guest)),
     );
-    on<AuthLoggedOut>((event, emit) => emit(const AuthState()));
+    on<AuthLoggedOut>((event, emit) async {
+      await _deleteUser();
+      _repository.logout();
+      emit(
+        const AuthState(
+          user: null,
+          status: AuthStatus.formVisible,
+          requiresReauthentication: true,
+        ),
+      );
+    });
     on<AuthSessionExpired>(
       (event, emit) => emit(
         AuthState(
@@ -101,12 +51,15 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     );
     on<AuthLoginSubmitted>(_onSubmitted);
     on<AuthRegistrationSubmitted>(_onRegistrationSubmitted);
+    on<AuthAutoLogon>(_onAutoLogon);
     _sessionExpiredSubscription = _repository.sessionExpired.listen(
       (username) => add(AuthSessionExpired(username)),
     );
   }
 
   final AuthRepository _repository;
+  final Future<void> Function(User) _saveUser;
+  final Future<void> Function() _deleteUser;
   late final StreamSubscription<String> _sessionExpiredSubscription;
 
   @override
@@ -115,11 +68,47 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     return super.close();
   }
 
+  Future<void> _onAutoLogon(
+    AuthAutoLogon event,
+    Emitter<AuthState> emit,
+  ) async {
+    final user = await UserService().getUser();
+    if (user != null) {
+      try {
+        await _repository.restoreSession(user);
+        await _saveUser(user);
+        await Future.delayed(const Duration(seconds: 3));
+        emit(
+          AuthState(
+            status: AuthStatus.authenticated,
+            user: user,
+            username: user.username,
+          ),
+        );
+      } on AuthException catch (error) {
+        emit(
+          AuthState(
+            status: AuthStatus.formVisible,
+            username: user.username,
+            errorMessage: error.message,
+            requiresReauthentication: true,
+          ),
+        );
+      }
+    } else {
+      emit(
+        AuthState(
+          status: AuthStatus.formVisible,
+          requiresReauthentication: true,
+        ),
+      );
+    }
+  }
+
   Future<void> _onSubmitted(
     AuthLoginSubmitted event,
     Emitter<AuthState> emit,
   ) async {
-    // Doppelte Klicks während des Requests ignorieren.
     if (state.status == AuthStatus.loading) return;
 
     final requiresReauthentication = state.requiresReauthentication;
@@ -135,6 +124,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
         username: event.username,
         password: event.password,
       );
+      await _saveUser(user);
       emit(
         AuthState(
           status: AuthStatus.authenticated,

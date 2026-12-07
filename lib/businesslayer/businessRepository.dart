@@ -22,15 +22,25 @@ class BusinessRepository {
     _db = await DBDataProvider.create(false);
   }
 
-Future<User?> getUser() async {
-  var users = _db.userBox.getAll();
-  if (users.isEmpty) return null;
-  return users.first;
-}
+  Future<User?> getUser() async {
+    var users = _db.userBox.getAll();
+    if (users.isEmpty) return null;
+    return users.first;
+  }
 
-void saveUser(User user) async {
-    await _db.userBox.putAsync(user);
-}
+  Future<void> deleteUser() async {
+    await _db.userBox.removeAllAsync();
+  }
+
+  Future<void> saveUser(User user) async {
+    if (user.id == 0) {
+      final users = _db.userBox.getAll();
+      if (users.isNotEmpty) {
+        user.id = users.first.id;
+      }
+    }
+    user.id = await _db.userBox.putAsync(user);
+  }
 
   Future<Configuration> loadConfig() async {
     Configuration result;
@@ -45,7 +55,9 @@ void saveUser(User user) async {
   }
 
   List<Waypoint> getTempWaypoints() {
-    Query<Waypoint> query = _db.waypointBox.query(Waypoint_.tempsave.equals(true)).build();
+    Query<Waypoint> query = _db.waypointBox
+        .query(Waypoint_.tempsave.equals(true))
+        .build();
     List<Waypoint> points = query.find();
     query.close();
     return points;
@@ -59,8 +71,8 @@ void saveUser(User user) async {
     _db.routePointBox.put(r);
   }
 
-  void saveConfig(Configuration config) async {
-    _db.configBox.put(config);
+  Future<void> saveConfig(Configuration config) async {
+    await _db.configBox.putAsync(config);
   }
 
   void dispose() {
@@ -74,21 +86,27 @@ void saveUser(User user) async {
   void saveRecordedRouteResult(RouteResult routeResult) {
     _db.store.runInTransaction(TxMode.write, () {
       _db.routeResult.put(routeResult);
-      final routePointIds = routeResult.routePoints
+      /*final routePointIds = routeResult.routePoints
           .map((routePoint) => routePoint.id)
-          .toSet();
+          .toSet();*/
+      int id = 0;
       for (final waypoint in _db.waypointBox.getAll()) {
         if (!waypoint.tempsave) continue;
-
-        final routePointId = waypoint.routePoints.targetId;
-        if (!routePointIds.contains(routePointId)) {
-          throw StateError(
-            'Temporärer Wegpunkt ${waypoint.id} ist keinem Punkt der Route zugeordnet.',
+        for (int i = id; i < routeResult.routePoints.length; i++) {
+          //final routePointId = waypoint.routePoints.targetId;
+          RoutePoint p = routeResult.routePoints[i];
+          print(
+            '${waypoint.longitude} ${p.longitude} ${waypoint.altitude} ${p.altitude}',
           );
+          if (waypoint.longitude == p.longitude &&
+              waypoint.latitude == p.latitude) {
+            waypoint.routePoints.target = p;
+            waypoint.tempsave = false;
+            _db.waypointBox.put(waypoint);
+            id = i;
+            break;
+          }
         }
-
-        waypoint.tempsave = false;
-        _db.waypointBox.put(waypoint);
       }
     });
   }
@@ -111,7 +129,7 @@ void saveUser(User user) async {
     return _db.routeResult.getAll();
   }
 
-  void saveWaypoint({
+  Waypoint saveWaypoint({
     required String name,
     required String description,
     required List<Uint8List> pictures,
@@ -131,6 +149,7 @@ void saveUser(User user) async {
       ..latitude = latitude
       ..altitude = altitude;
     _db.waypointBox.put(waypoint);
+    return waypoint;
   }
 
   Future<List<Waypoint>> fetchAndSavePeaks({

@@ -1,5 +1,1 @@
-enum AppAction {
-  open,
-  edit,
-  export,
-}
+enum AppAction { open, edit, delete, export, versus }

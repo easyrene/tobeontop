@@ -1,12 +1,13 @@
-import 'package:be_on_top/businesslayer/gps/GPSFusionService.dart';
+import 'dart:typed_data';
+
+import 'package:be_on_top/domainlayer/fustionUpdate.dart';
 import 'package:be_on_top/domainlayer/routePoint.dart';
 import 'package:be_on_top/domainlayer/routeResult.dart';
 import 'package:be_on_top/domainlayer/routeStats.dart';
+import 'package:be_on_top/domainlayer/waypoint.dart';
 import 'package:equatable/equatable.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:mapsforge_flutter/mapsforge.dart' show MapModel;
-
-import 'mapNavigationEvent.dart';
 
 enum MapStatus {
   initial,
@@ -44,6 +45,7 @@ class MapNavigationState extends Equatable {
   final bool isRecording;
   final String? errorMessage;
   final bool gpsAvailable;
+  final bool gpsConsuming;
   final double highestPoint;
   final double lowestPoint;
   final bool isMoving;
@@ -53,14 +55,24 @@ class MapNavigationState extends Equatable {
   final ActivityModel activityModel;
   final DownloadStatus dlStatus;
   final double downloadProgress;
+  final bool downloadPulseOn;
   final List<LatLng> trackingPoints;
   final List<RoutePoint> recordedRoutePoints;
+  final List<RoutePoint> remainingLoadedRoutePoints;
+  final bool isSavedRecordingDisplayed;
   final RouteStats routeStats;
   final bool demDownloadEnabled;
   final bool demAllowMobileData;
+  final bool showRouteWaypoints;
+  final bool mapReady;
+  final Waypoint? selectedWaypoint;
+  final List<Uint8List> selectedWaypointPhotos;
+  final int selectedWaypointPhotoIndex;
+  final String? waypointPhotoError;
 
   const MapNavigationState({
     this.downloadProgress = 0,
+    this.downloadPulseOn = false,
     this.status = MapStatus.initial,
     this.engine = MapEngine.flutterMap,
     this.renderMode = RenderMode.online,
@@ -77,6 +89,7 @@ class MapNavigationState extends Equatable {
     this.isRecording = false,
     this.errorMessage,
     this.gpsAvailable = false,
+    this.gpsConsuming = false,
     this.highestPoint = 0,
     this.lowestPoint = 0,
     this.isMoving = false,
@@ -86,9 +99,17 @@ class MapNavigationState extends Equatable {
     this.activityModel = ActivityModel.hiking,
     this.trackingPoints = const [],
     this.recordedRoutePoints = const [],
+    this.remainingLoadedRoutePoints = const [],
+    this.isSavedRecordingDisplayed = false,
     this.routeStats = const RouteStats(),
     this.demAllowMobileData = false,
     this.demDownloadEnabled = false,
+    this.showRouteWaypoints = true,
+    this.mapReady = false,
+    this.selectedWaypoint,
+    this.selectedWaypointPhotos = const [],
+    this.selectedWaypointPhotoIndex = 0,
+    this.waypointPhotoError,
   });
 
   MapNavigationState copyWith({
@@ -97,6 +118,7 @@ class MapNavigationState extends Equatable {
     MapEngine? engine,
     DownloadStatus? dlStatus,
     double? downloadProgress,
+    bool? downloadPulseOn,
     bool? deviceIsOnline,
     MapModel? mapModel,
     RoutePoint? currentRoutePoint,
@@ -113,6 +135,7 @@ class MapNavigationState extends Equatable {
     bool clearDestination = false,
     bool clearRoute = false,
     bool? gpsAvailable,
+    bool? gpsConsuming,
     bool? isMoving,
     int? movementDuration,
     int? totalDuration,
@@ -120,9 +143,19 @@ class MapNavigationState extends Equatable {
     ActivityModel? activityModel,
     List<LatLng>? trackingPoints,
     List<RoutePoint>? recordedRoutePoints,
+    List<RoutePoint>? remainingLoadedRoutePoints,
+    bool? isSavedRecordingDisplayed,
     RouteStats? routeStats,
     bool? demAllowMobileData,
     bool? demDownloadEnabled,
+    bool? showRouteWaypoints,
+    bool? mapReady,
+    Waypoint? selectedWaypoint,
+    bool clearSelectedWaypoint = false,
+    List<Uint8List>? selectedWaypointPhotos,
+    int? selectedWaypointPhotoIndex,
+    String? waypointPhotoError,
+    bool clearWaypointPhotoError = false,
   }) {
     return MapNavigationState(
       status: status ?? this.status,
@@ -130,6 +163,7 @@ class MapNavigationState extends Equatable {
       engine: engine ?? this.engine,
       dlStatus: dlStatus ?? this.dlStatus,
       downloadProgress: downloadProgress ?? this.downloadProgress,
+      downloadPulseOn: downloadPulseOn ?? this.downloadPulseOn,
       deviceIsOnline: deviceIsOnline ?? this.deviceIsOnline,
       mapModel: mapModel ?? this.mapModel,
       currentPosition: clearCurrentPosition
@@ -144,6 +178,7 @@ class MapNavigationState extends Equatable {
       isRecording: isRecording ?? this.isRecording,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
       gpsAvailable: gpsAvailable ?? this.gpsAvailable,
+      gpsConsuming: gpsConsuming ?? this.gpsConsuming,
       isMoving: isMoving ?? this.isMoving,
       movementDuration: movementDuration ?? this.movementDuration,
       totalDuration: totalDuration ?? this.totalDuration,
@@ -151,9 +186,28 @@ class MapNavigationState extends Equatable {
       activityModel: activityModel ?? this.activityModel,
       trackingPoints: trackingPoints ?? this.trackingPoints,
       recordedRoutePoints: recordedRoutePoints ?? this.recordedRoutePoints,
+      remainingLoadedRoutePoints: clearRoute
+          ? const []
+          : (remainingLoadedRoutePoints ?? this.remainingLoadedRoutePoints),
+      isSavedRecordingDisplayed:
+          isSavedRecordingDisplayed ?? this.isSavedRecordingDisplayed,
       routeStats: routeStats ?? this.routeStats,
       demAllowMobileData: demAllowMobileData ?? this.demAllowMobileData,
       demDownloadEnabled: demDownloadEnabled ?? this.demDownloadEnabled,
+      showRouteWaypoints: showRouteWaypoints ?? this.showRouteWaypoints,
+      mapReady: mapReady ?? this.mapReady,
+      selectedWaypoint: clearSelectedWaypoint
+          ? null
+          : (selectedWaypoint ?? this.selectedWaypoint),
+      selectedWaypointPhotos: clearSelectedWaypoint
+          ? const []
+          : (selectedWaypointPhotos ?? this.selectedWaypointPhotos),
+      selectedWaypointPhotoIndex: clearSelectedWaypoint
+          ? 0
+          : (selectedWaypointPhotoIndex ?? this.selectedWaypointPhotoIndex),
+      waypointPhotoError: clearSelectedWaypoint || clearWaypointPhotoError
+          ? null
+          : (waypointPhotoError ?? this.waypointPhotoError),
     );
   }
 
@@ -172,12 +226,22 @@ class MapNavigationState extends Equatable {
     isRecording,
     errorMessage,
     gpsAvailable,
-    errorMessage,
+    gpsConsuming,
+    dlStatus,
+    downloadProgress,
+    downloadPulseOn,
     movementDuration,
     totalDuration,
     trackingPoints,
     recordedRoutePoints,
+    remainingLoadedRoutePoints,
+    isSavedRecordingDisplayed,
     routeStats,
     activityModel,
+    showRouteWaypoints,
+    selectedWaypoint,
+    selectedWaypointPhotos,
+    selectedWaypointPhotoIndex,
+    waypointPhotoError,
   ];
 }

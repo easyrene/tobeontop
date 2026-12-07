@@ -15,12 +15,23 @@ class GetAllRouteResults extends RouteEvent {
 }
 
 class SaveTrack extends RouteEvent {
-  const SaveTrack(this.result);
+  const SaveTrack(this.result, {this.saveOnline = false});
 
   final RouteResult result;
+  final bool saveOnline;
 
   @override
-  List<Object?> get props => [result];
+  List<Object?> get props => [result, saveOnline];
+}
+
+class DeleteTrack extends RouteEvent {
+  const DeleteTrack(this.id, {this.localRoute});
+
+  final String id;
+  final RouteResult? localRoute;
+
+  @override
+  List<Object?> get props => [id, localRoute];
 }
 
 class ImportRoute extends RouteEvent {

@@ -1,112 +1,123 @@
 import 'package:be_on_top/businesslayer/basic/basicConverter.dart';
+import 'package:be_on_top/businesslayer/speedCalculator.dart';
+import 'package:be_on_top/datalayer/mapUrls.dart';
+import 'package:be_on_top/datalayer/tileProvider.dart';
 import 'package:be_on_top/domainlayer/configuration.dart';
 import 'package:be_on_top/domainlayer/routePoint.dart';
-import 'package:be_on_top/state/mainbloc.dart';
+import 'package:be_on_top/domainlayer/waypoint.dart';
+import 'package:be_on_top/state/main/mainbloc.dart';
+import 'package:be_on_top/state/main/mainstate.dart';
 import 'package:be_on_top/state/map/mapNavigationEvent.dart';
-import 'package:be_on_top/ui/map/commonControlFunctions.dart';
+import 'package:be_on_top/ui/common/iconText.dart';
+import 'package:be_on_top/ui/common/widgetfactory.dart';
+import 'package:be_on_top/ui/map/commonMapControlFunctions.dart';
 import 'package:be_on_top/ui/map/overlayFactory.dart';
 import 'package:be_on_top/ui/elevationProfilePage.dart';
 import 'package:be_on_top/ui/map/waypointCreatePage.dart';
-import 'package:be_on_top/ui/widgetfactory.dart';
+import 'package:be_on_top/ui/map/waypointInfoOverlay.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:be_on_top/state/map/mapBloc.dart';
 import 'package:be_on_top/state/map/mapNavigationState.dart';
+import 'package:be_on_top/state/map/trackingEngine.dart';
+import 'package:be_on_top/state/activityProfile.dart';
 import 'package:be_on_top/ui/common/mapUiStyles.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:flutter_speed_dial/flutter_speed_dial.dart';
 import 'package:intl/intl.dart';
-
 import 'gpsMetric.dart';
+import 'flutterMapViewCubit.dart';
 
-class FlutterMapView extends StatefulWidget {
+enum MapGate { noGps, waiting, ready }
+
+MapGate mapGateFor(MapNavigationState state) {
+  if (state.isRouteLoaded && state.currentPosition != null) {
+    return MapGate.ready;
+  }
+  if (!state.gpsAvailable) return MapGate.noGps;
+  if (state.currentPosition == null || !state.gpsConsuming) {
+    return MapGate.waiting;
+  }
+  return MapGate.ready;
+}
+
+List<RoutePoint> elevationProfilePointsFor(MapNavigationState state) =>
+    state.isRecording
+    ? state.recordedRoutePoints
+    : state.remainingLoadedRoutePoints;
+
+class FlutterMapView extends StatelessWidget with WidgetsBindingObserver {
   const FlutterMapView({super.key});
 
   @override
-  State<FlutterMapView> createState() => _FlutterMapViewState();
+  Widget build(BuildContext context) {
+    final mapBloc = context.read<MapBloc>();
+    final mainBloc = context.read<MainBloc>();
+    return BlocProvider(
+      lazy: false,
+      create: (_) {
+        final cubit = FlutterMapViewCubit(
+          mapBloc: mapBloc,
+          initialState: mapBloc.state,
+        );
+        if (mapBloc.state.gpsAvailable) {
+          if (!mapBloc.state.gpsConsuming) mapBloc.add(StartGPSUpdate());
+        } else {
+          mapBloc.add(CheckGPSAvailable());
+        }
+
+        final showRouteWaypoints = mainBloc.state.config?.showRouteWaypoints;
+        if (showRouteWaypoints != null) {
+          mapBloc.add(RouteWaypointsVisibilityChanged(showRouteWaypoints));
+        }
+        return cubit;
+      },
+      child: const _FlutterMapViewBody(),
+    );
+  }
 }
 
-class _FlutterMapViewState extends State<FlutterMapView> {
-  final MapController controller = MapController();
-  final GlobalKey _mapKey = GlobalKey();
-  bool _followPosition = true;
-  bool _programmaticMove = false;
-  int _selectedRoutePointIndex = 0;
-  int? _selectedRouteId;
+class _FlutterMapViewBody extends StatelessWidget {
+  const _FlutterMapViewBody();
 
-  void _selectNearestRoutePoint(MapNavigationState state, LatLng location) {
-    final points = state.recordedRoutePoints;
-    var nearestIndex = 0;
-    var nearestDistance = double.infinity;
-    for (var index = 0; index < points.length; index++) {
-      final distance = Geolocator.distanceBetween(
-        location.latitude,
-        location.longitude,
-        points[index].latitude,
-        points[index].longitude,
-      );
-      if (distance < nearestDistance) {
-        nearestDistance = distance;
-        nearestIndex = index;
-      }
-    }
-    if (nearestIndex != _selectedRoutePointIndex) {
-      setState(() => _selectedRoutePointIndex = nearestIndex);
-    }
-  }
-
-  void _handleRoutePointPointerMove(
-      MapNavigationState state,
-      PointerMoveEvent event,
-      ) {
-    final renderObject = _mapKey.currentContext?.findRenderObject();
-    if (renderObject is! RenderBox) return;
-    final mapOffset = renderObject.globalToLocal(event.position);
-    _selectNearestRoutePoint(
-      state,
-      controller.camera.screenOffsetToLatLng(mapOffset),
+  static String _tileUrlFor(MainState mainState) {
+    final config = mainState.config;
+    if (config == null) return MapUrls.beOnTopMap;
+    return MapUrls.urlFor(
+      MapSource.values[config.mapType
+          .clamp(0, MapSource.values.length - 1)
+          .toInt()],
+      customUrl: config.customMapUrl,
     );
   }
 
-  void _centerOnMe(MapNavigationState state) {
-    final position = state.currentPosition;
-    if (position == null) return;
-    _followPosition = true;
-    _moveProgrammatically(LatLng(position.lat, position.lon), 16);
-  }
-
-  void _moveProgrammatically(LatLng center, double zoom) {
-    _programmaticMove = true;
-    controller.move(center, zoom);
-    Future<void>.microtask(() => _programmaticMove = false);
-  }
-
-  void _zoomIn() {
-    final camera = controller.camera;
-    controller.move(camera.center, (camera.zoom + 1).clamp(3.0, 22.0));
-  }
-
-  void _zoomOut() {
-    final camera = controller.camera;
-    controller.move(camera.center, camera.zoom - 1);
-  }
-
   void _onStateChanged(BuildContext context, MapNavigationState state) {
-    if (state.routeResult?.id != _selectedRouteId) {
-      _selectedRouteId = state.routeResult?.id;
-      _selectedRoutePointIndex = 0;
+    final viewCubit = context.read<FlutterMapViewCubit>();
+    viewCubit.onMapStateChanged(state);
+
+    if (mapGateFor(state) != MapGate.ready) {
+      viewCubit.setMapAttached(false);
     }
+
     if (!state.gpsAvailable) {
       context.read<MapBloc>().add(CheckGPSAvailable());
-    } else if (state.status != MapStatus.tracking) {
+    } else if (state.status != MapStatus.tracking || !state.gpsConsuming) {
       context.read<MapBloc>().add(StartGPSUpdate());
-    } else if (_followPosition && !_programmaticMove) {
-      _moveProgrammatically(
-        LatLng(state.currentPosition!.lat, state.currentPosition!.lon),
-        controller.camera.zoom,
-      );
+    }
+  }
+
+  Future<void> _addWaypoint(BuildContext context) async {
+    final points = context.read<MapBloc>().state.recordedRoutePoints;
+    if (points.isEmpty) return;
+    final waypoint = await Navigator.of(context).push<Waypoint>(
+      MaterialPageRoute<Waypoint>(
+        builder: (_) => WaypointCreatePage(routePoint: points.last),
+      ),
+    );
+    if (waypoint != null && context.mounted) {
+      context.read<FlutterMapViewCubit>().waypointCreated();
     }
   }
 
@@ -114,191 +125,249 @@ class _FlutterMapViewState extends State<FlutterMapView> {
   Widget build(BuildContext context) {
     return BlocListener<MapBloc, MapNavigationState>(
       listenWhen: (previous, current) =>
-      previous.gpsAvailable != current.gpsAvailable ||
+          previous.gpsAvailable != current.gpsAvailable ||
+          previous.gpsConsuming != current.gpsConsuming ||
           previous.status != current.status ||
           previous.routeResult?.id != current.routeResult?.id ||
+          !identical(previous.routeResult, current.routeResult) ||
+          !identical(
+            previous.remainingLoadedRoutePoints,
+            current.remainingLoadedRoutePoints,
+          ) ||
+          previous.mapReady != current.mapReady ||
           previous.currentPosition?.lat != current.currentPosition?.lat ||
           previous.currentPosition?.lon != current.currentPosition?.lon,
       listener: _onStateChanged,
-      child: BlocBuilder<MapBloc, MapNavigationState>(
-        builder: (context, state) {
-          final position = state.currentPosition;
-          if (position == null) {
-            return WidgetFactory.createLoadingScreen('Warte auf GPS Signal...');
+      child: BlocListener<MainBloc, MainState>(
+        listenWhen: (previous, current) =>
+            previous.config?.showRouteWaypoints !=
+            current.config?.showRouteWaypoints,
+        listener: (context, mainState) {
+          final show = mainState.config?.showRouteWaypoints;
+          if (show != null) {
+            context.read<MapBloc>().add(RouteWaypointsVisibilityChanged(show));
           }
-          return Scaffold(
-            body: Stack(
-              children: [
-                FlutterMap(
-                  key: _mapKey,
-                  mapController: controller,
-                  options: MapOptions(
-                    initialCenter: LatLng(position.lat, position.lon),
-                    initialZoom: 16,
-                    onMapEvent: (event) {
-                      if (!_programmaticMove && event is MapEventMove) {
-                        setState(() => _followPosition = false);
-                      }
-                    },
-                  ),
-                  children: OverlayFactory.createMapOverlays(
-                    state: state,
-                    selectedRoutePointIndex: _selectedRoutePointIndex,
-                    onRoutePointPointerMove: (event) =>
-                        _handleRoutePointPointerMove(state, event),
-                  ),
-                ),
-                GpsInfoSheet(routePointIndex: _selectedRoutePointIndex),
-                Positioned(
-                  top: 12,
-                  left: 12,
-                  right: 12,
-                  child: _TopBar(state: state),
-                ),
-                Positioned(
-                  right: 12,
-                  bottom: 120,
-                  child: _MapControls(
-                    state: state,
-                    onCenter: () => _centerOnMe(state),
-                    onZoomIn: _zoomIn,
-                    onZoomOut: _zoomOut,
-                  ),
-                ),
-              ],
-            ),
-          );
         },
+        child: BlocSelector<MapBloc, MapNavigationState, MapGate>(
+          selector: mapGateFor,
+          builder: (context, gate) {
+            switch (gate) {
+              case MapGate.noGps:
+                return WidgetFactory.createFailureScreen(
+                  'Die Karte ist ohne Zugriff auf das GPS nicht verfügbar.',
+                );
+              case MapGate.waiting:
+                return WidgetFactory.createLoadingScreen(
+                  'Warte auf GPS Signal...',
+                );
+              case MapGate.ready:
+                return _buildMapScreen(context);
+            }
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMapScreen(BuildContext context) {
+    final mapState = context.read<MapBloc>().state;
+    final routePoints = mapState.routeResult?.routePoints;
+    final routeStart =
+        mapState.isRouteLoaded &&
+            !mapState.isRecording &&
+            routePoints != null &&
+            routePoints.isNotEmpty
+        ? routePoints.first
+        : null;
+    final start = routeStart == null
+        ? LatLng(mapState.currentPosition!.lat, mapState.currentPosition!.lon)
+        : LatLng(routeStart.latitude, routeStart.longitude);
+    final viewCubit = context.read<FlutterMapViewCubit>();
+    return Scaffold(
+      body: Stack(
+        children: [
+          BlocSelector<MainBloc, MainState, String>(
+            selector: _tileUrlFor,
+            builder: (context, tileUrlTemplate) => FlutterMap(
+              key: viewCubit.mapKey,
+              mapController: viewCubit.controller,
+              options: MapOptions(
+                initialCenter: start,
+                initialZoom: routeStart == null
+                    ? 16
+                    : FlutterMapViewCubit.routeReviewZoom,
+                onMapReady: viewCubit.onMapReady,
+                onMapEvent: (event) {
+                  if (event is MapEventMove &&
+                      (event.source == MapEventSource.onDrag ||
+                          event.source == MapEventSource.onMultiFinger)) {
+                    context.read<FlutterMapViewCubit>().setFollowing(false);
+                  }
+                },
+              ),
+              children: OverlayFactory.createMapOverlays(
+                tileUrlTemplate: tileUrlTemplate,
+                tileLayer: context.read<MapBloc>().tileProvider.createLayer(
+                  urlTemplate: tileUrlTemplate,
+                ),
+                onRoutePointPointerMove: viewCubit.handleRoutePointPointerMove,
+              ),
+            ),
+          ),
+          const GpsInfoSheet(),
+          const Positioned(top: 12, left: 12, right: 12, child: _TopBar()),
+          const Positioned(
+            left: 16,
+            right: 16,
+            bottom: 16,
+            child: WaypointInfoOverlay(),
+          ),
+          Positioned(
+            right: 12,
+            bottom: 120,
+            child: _MapControls(
+              onCenter: viewCubit.centerOnMe,
+              onZoomIn: viewCubit.zoomIn,
+              onZoomOut: viewCubit.zoomOut,
+              onToggleRouteWaypoints: viewCubit.toggleRouteWaypoints,
+              onAddWaypoint: () => _addWaypoint(context),
+            ),
+          ),
+          const Positioned(left: 12, top: 64, child: _TileSourceIndicator()),
+        ],
       ),
     );
   }
 }
 
+// -----------------------------------------------------------------------------
+// Obere Leiste
+// -----------------------------------------------------------------------------
+
 class _TopBar extends StatelessWidget {
-  const _TopBar({required this.state});
-
-  final MapNavigationState state;
+  const _TopBar();
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Container(
-              decoration: MapUiStyles.pillDecoration(color: MapUiStyles.panel),
-              padding: MapUiStyles.pillPadding,
-              child: _IconText(
-                icon: Icons.circle,
-                iconColor: MapUiStyles.accent,
-                iconSize: 9,
-                gap: 7,
-                text: _formatElapsedTime(state.totalDuration),
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-            Material(
-              color: MapUiStyles.mapControlBackground,
-              elevation: 3,
-              shape: const RoundedRectangleBorder(
-                borderRadius: MapUiStyles.pillRadius,
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: Padding(
-                padding: MapUiStyles.pillPadding,
-                child: _IconText(
-                  icon: Icons.gps_fixed,
-                  iconColor: state.gpsAvailable
-                      ? MapUiStyles.accent
-                      : MapUiStyles.mutedText,
-                  iconSize: 16,
-                  gap: 6,
-                  text: _gpsStatusLabel(state),
-                  style: MapUiStyles.statusText,
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Container(
-          decoration: MapUiStyles.pillDecoration(
-            color: MapUiStyles.activityPill,
-          ),
-          padding: MapUiStyles.pillPadding,
-          child: _IconText(
-            icon: Icons.terrain,
-            iconColor: Colors.black,
-            iconSize: 16,
-            gap: 6,
-            text: CommonConrolFunctions.activityModelLabel(state.activityModel),
-            style: MapUiStyles.statusText,
-          ),
-        ),
-      ],
+    final activityModel = context.select((MapBloc b) => b.state.activityModel);
+    final totalDuration = context.select((MapBloc b) => b.state.totalDuration);
+    final gpsAvailable = context.select((MapBloc b) => b.state.gpsAvailable);
+    final accuracy = context.select(
+      (MapBloc b) => b.state.currentPosition?.horizontalAccuracyMeters,
     );
-  }
-}
 
-class _IconText extends StatelessWidget {
-  const _IconText({
-    required this.icon,
-    required this.iconColor,
-    required this.iconSize,
-    required this.gap,
-    required this.text,
-    required this.style,
-  });
-
-  final IconData icon;
-  final Color iconColor;
-  final double iconSize;
-  final double gap;
-  final String text;
-  final TextStyle style;
-
-  @override
-  Widget build(BuildContext context) {
     return Row(
-      mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(icon, color: iconColor, size: iconSize),
-        SizedBox(width: gap),
-        Text(text, style: style),
+        Expanded(
+          child: Row(
+            children: [
+              Expanded(
+                child: Container(
+                  decoration: MapUiStyles.pillDecoration(
+                    color: MapUiStyles.activityPill,
+                  ),
+                  padding: MapUiStyles.pillPadding,
+                  child: Row(
+                    children: [
+                      const Icon(Icons.terrain, color: Colors.black, size: 16),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          CommonMapConrolFunctions.activityModelLabel(
+                            activityModel,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                          maxLines: 1,
+                          style: MapUiStyles.statusText,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                decoration: MapUiStyles.pillDecoration(
+                  color: MapUiStyles.panel,
+                ),
+                padding: MapUiStyles.pillPadding,
+                child: IconText(
+                  icon: Icons.circle,
+                  iconColor: MapUiStyles.accent,
+                  iconSize: 9,
+                  gap: 7,
+                  text: _formatElapsedTime(totalDuration),
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 8),
+        Material(
+          color: MapUiStyles.mapControlBackground,
+          elevation: 3,
+          shape: const RoundedRectangleBorder(
+            borderRadius: MapUiStyles.pillRadius,
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: MapUiStyles.pillPadding,
+            child: IconText(
+              icon: Icons.gps_fixed,
+              iconColor: gpsAvailable
+                  ? MapUiStyles.accent
+                  : MapUiStyles.mutedText,
+              iconSize: 16,
+              gap: 6,
+              text: _gpsStatusLabel(gpsAvailable, accuracy),
+              style: MapUiStyles.statusText,
+            ),
+          ),
+        ),
       ],
     );
   }
 }
+
+// -----------------------------------------------------------------------------
+// Karten-Buttons
+// -----------------------------------------------------------------------------
 
 class _MapControls extends StatelessWidget {
   const _MapControls({
-    required this.state,
     required this.onCenter,
     required this.onZoomIn,
     required this.onZoomOut,
+    required this.onToggleRouteWaypoints,
+    required this.onAddWaypoint,
   });
 
-  final MapNavigationState state;
   final VoidCallback onCenter;
   final VoidCallback onZoomIn;
   final VoidCallback onZoomOut;
+  final VoidCallback onToggleRouteWaypoints;
+  final VoidCallback onAddWaypoint;
 
   @override
   Widget build(BuildContext context) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        FloatingActionButton.small(
-          heroTag: 'center_on_me',
-          backgroundColor: MapUiStyles.accent,
-          foregroundColor: Colors.black,
-          onPressed: onCenter,
-          child: const Icon(Icons.my_location),
+        BlocSelector<FlutterMapViewCubit, FlutterMapViewState, bool>(
+          selector: (state) => state.following,
+          builder: (context, isFollowing) => FloatingActionButton.small(
+            heroTag: 'center_on_me',
+            backgroundColor: isFollowing ? MapUiStyles.accent : Colors.white,
+            foregroundColor: Colors.black,
+            onPressed: onCenter,
+            child: Icon(
+              isFollowing ? Icons.my_location : Icons.location_searching,
+            ),
+          ),
         ),
         const SizedBox(height: 8),
         Material(
@@ -329,20 +398,35 @@ class _MapControls extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 10),
-        _ActionsSpeedDial(state: state),
+        _ActionsSpeedDial(
+          onToggleRouteWaypoints: onToggleRouteWaypoints,
+          onAddWaypoint: onAddWaypoint,
+        ),
       ],
     );
   }
 }
 
 class _ActionsSpeedDial extends StatelessWidget {
-  const _ActionsSpeedDial({required this.state});
+  const _ActionsSpeedDial({
+    required this.onToggleRouteWaypoints,
+    required this.onAddWaypoint,
+  });
 
-  final MapNavigationState state;
+  final VoidCallback onToggleRouteWaypoints;
+  final VoidCallback onAddWaypoint;
 
   @override
   Widget build(BuildContext context) {
-    final position = state.currentPosition!;
+    // Nur die drei Werte, die das Menü wirklich anzeigt.
+    final isRecording = context.select((MapBloc b) => b.state.isRecording);
+    final hasRecordedPoints = context.select(
+      (MapBloc b) => b.state.recordedRoutePoints.isNotEmpty,
+    );
+    final showRouteWaypoints = context.select(
+      (MapBloc b) => b.state.showRouteWaypoints,
+    );
+
     return SpeedDial(
       icon: Icons.add,
       activeIcon: Icons.close,
@@ -352,35 +436,64 @@ class _ActionsSpeedDial extends StatelessWidget {
       spaceBetweenChildren: 8,
       direction: SpeedDialDirection.up,
       children: [
-        if (state.isRecording && state.recordedRoutePoints.isNotEmpty)
+        if (isRecording && hasRecordedPoints)
           SpeedDialChild(
             child: const Icon(Icons.add_location_alt_outlined),
             label: Intl.message('Wegpunkt hinzufügen', name: 'addWaypoint'),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => WaypointCreatePage(
-                  routePoint: state.recordedRoutePoints.last,
-                ),
-              ),
-            ),
+            onTap: onAddWaypoint,
           ),
+        SpeedDialChild(
+          child: Icon(
+            showRouteWaypoints ? Icons.location_on : Icons.location_off,
+          ),
+          label: showRouteWaypoints
+              ? Intl.message(
+                  'Routen-Wegpunkte ausblenden',
+                  name: 'hideRouteWaypoints',
+                )
+              : Intl.message(
+                  'Routen-Wegpunkte anzeigen',
+                  name: 'showRouteWaypoints',
+                ),
+          onTap: onToggleRouteWaypoints,
+        ),
         SpeedDialChild(
           child: const Icon(Icons.save_outlined),
           label: Intl.message('Karte offline speichern', name: 'saveMap'),
-          onTap: () => context.read<MapBloc>().add(
-            DownloadMapParts(3, 16, position.lat, position.lon),
-          ),
+          onTap: () {
+            final bloc = context.read<MapBloc>();
+            final position = bloc.state.currentPosition;
+            if (position == null) return;
+            final config = context.read<MainBloc>().state.config;
+            final urlTemplate = config == null
+                ? MapUrls.beOnTopMap
+                : MapUrls.urlFor(
+                    MapSource.values[config.mapType
+                        .clamp(0, MapSource.values.length - 1)
+                        .toInt()],
+                    customUrl: config.customMapUrl,
+                  );
+            bloc.add(
+              DownloadMapParts(
+                3,
+                16,
+                position.lat,
+                position.lon,
+                urlTemplate: urlTemplate,
+              ),
+            );
+          },
         ),
         SpeedDialChild(
           child: Icon(
             Icons.fiber_manual_record,
-            color: state.isRecording ? Colors.red : Colors.black,
+            color: isRecording ? Colors.red : Colors.black,
             size: 32,
           ),
-          label: state.isRecording
+          label: isRecording
               ? Intl.message('Stop tracking', name: 'stopTracking')
               : Intl.message('Start tracking', name: 'startTracking'),
-          onTap: () => _toggleRecording(context, state),
+          onTap: () => _toggleRecording(context),
         ),
         SpeedDialChild(
           child: const Icon(Icons.delete_outline),
@@ -392,28 +505,31 @@ class _ActionsSpeedDial extends StatelessWidget {
   }
 }
 
-Future<void> _toggleRecording(
-    BuildContext context,
-    MapNavigationState state,
-    ) async {
-  if (state.isRecording) {
-    CommonConrolFunctions.stopRecording(context);
+Future<void> _toggleRecording(BuildContext context) async {
+  final mapState = context.read<MapBloc>().state;
+  if (mapState.isRecording) {
+    CommonMapConrolFunctions.stopRecording(context);
     return;
   }
   bool? demDownload = false;
-  if (BasicConverter.convertIntToDemType(
-    context.read<MainBloc>().state.config!.demType,
-  ) ==
-      DemDownloadType.ask) {
+  final config = context.read<MainBloc>().state.config!;
+  // Nur nachfragen, wenn Höhendaten überhaupt heruntergeladen werden dürfen.
+  if (config.demDownload &&
+      BasicConverter.convertIntToDemType(config.demType) ==
+          DemDownloadType.ask) {
     demDownload = await WidgetFactory.showYesNoDialog(
       context,
       title: 'Höhenprofil...',
       message:
-      'Sollen die Höhendaten heruntergeladen werden um die Genauigkeit zu erhöhen?',
+          'Sollen die Höhendaten heruntergeladen werden um die Genauigkeit zu erhöhen?',
     );
   }
   if (!context.mounted) return;
-  CommonConrolFunctions.chooseActivityAndStartRecording(context, state.activityModel, demDownload,);
+  CommonMapConrolFunctions.chooseActivityAndStartRecording(
+    context,
+    mapState.activityModel,
+    demDownload,
+  );
 }
 
 String _formatElapsedTime(int milliseconds) {
@@ -424,10 +540,11 @@ String _formatElapsedTime(int milliseconds) {
   return '$hours:$minutes:$seconds';
 }
 
-String _gpsStatusLabel(MapNavigationState state) {
-  if (!state.gpsAvailable) return 'GPS unavailable';
-  final accuracy = state.currentPosition?.horizontalAccuracyMeters;
-  return accuracy != null && accuracy > 20 ? 'GPS weak' : 'GPS good';
+String _gpsStatusLabel(bool gpsAvailable, double? accuracyMeters) {
+  if (!gpsAvailable) return 'GPS unavailable';
+  return accuracyMeters != null && accuracyMeters > 20
+      ? 'GPS weak'
+      : 'GPS good';
 }
 
 String _formatDistance(double meters) {
@@ -436,102 +553,216 @@ String _formatDistance(double meters) {
       : '${meters.toStringAsFixed(0)} m';
 }
 
-/// Strecke, Auf- und Abstieg vom Start bis zum gewählten Routenpunkt.
-(double, double, double) _routeProgress(List<RoutePoint> points, int index) {
-  var distance = 0.0;
-  var ascent = 0.0;
-  var descent = 0.0;
-  for (var i = 1; i <= index; i++) {
-    final previous = points[i - 1];
-    final point = points[i];
-    distance += Geolocator.distanceBetween(
-      previous.latitude,
-      previous.longitude,
-      point.latitude,
-      point.longitude,
-    );
-    final altitudeDifference = point.altitude - previous.altitude;
-    if (altitudeDifference > 0) {
-      ascent += altitudeDifference;
-    } else {
-      descent -= altitudeDifference;
+// -----------------------------------------------------------------------------
+// Info-Sheet
+// -----------------------------------------------------------------------------
+
+/// Kumulierte Strecke, Auf- und Abstieg je Routenpunkt. Wird einmal pro
+/// Punkteliste berechnet; die Auswahl eines Punktes ist danach ein Array-Zugriff
+/// statt einer Schleife über den halben Track.
+class _RouteProgressTable {
+  _RouteProgressTable(List<RoutePoint> points, ActivityProfile profile)
+    : distance = List<double>.filled(points.length, 0.0),
+      elevation = RouteElevationProgress(points, profile: profile) {
+    for (var i = 1; i < points.length; i++) {
+      final previous = points[i - 1];
+      final point = points[i];
+      distance[i] =
+          distance[i - 1] +
+          Geolocator.distanceBetween(
+            previous.latitude,
+            previous.longitude,
+            point.latitude,
+            point.longitude,
+          );
     }
   }
-  return (distance, ascent, descent);
+
+  final List<double> distance;
+  final RouteElevationProgress elevation;
+
+  List<double> get ascent => elevation.ascent;
+  List<double> get descent => elevation.descent;
 }
 
 class GpsInfoSheet extends StatelessWidget {
-  const GpsInfoSheet({required this.routePointIndex, super.key});
-
-  final int routePointIndex;
-
+  const GpsInfoSheet({super.key});
   @override
   Widget build(BuildContext context) {
     return DraggableScrollableSheet(
-      initialChildSize: 0.12,
-      minChildSize: 0.12,
+      initialChildSize: 0.18,
+      minChildSize: 0.06,
       maxChildSize: 0.38,
       snap: true,
-      snapSizes: const [0.12, 0.38],
+      snapSizes: const [0.06, 0.18, 0.38],
+      // Dieser Builder läuft bei jedem Ziehen des Sheets. Deshalb enthält er
+      // keine Bloc-Builder und keine Berechnungen: Die Inhalte sind eigene
+      // Widgets, die nur auf ihre Daten hören (das Höhenprofil ist `const`
+      // und wird beim Ziehen gar nicht neu gebaut).
       builder: (context, scrollController) {
-        return BlocBuilder<MapBloc, MapNavigationState>(
-          builder: (context, state) {
-            final routePoints = state.recordedRoutePoints;
-            final reviewingRoute =
-                state.isRouteLoaded &&
-                    !state.isRecording &&
-                    routePoints.isNotEmpty;
-            final (distance, ascent, descent) = reviewingRoute
-                ? _routeProgress(
-              routePoints,
-              routePointIndex.clamp(0, routePoints.length - 1),
-            )
-                : (
+        return Material(
+          elevation: 10,
+          color: MapUiStyles.panel,
+          borderRadius: MapUiStyles.pillRadius,
+          clipBehavior: Clip.antiAlias,
+          child: CustomScrollView(
+            controller: scrollController,
+            slivers: [
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 20, 16, 12),
+                  child: const _GpsMetrics(),
+                ),
+              ),
+              const SliverFillRemaining(
+                hasScrollBody: false,
+                child: Padding(
+                  padding: EdgeInsets.only(top: 5, bottom: 3),
+                  child: _ElevationSection(),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _ElevationSection extends StatelessWidget {
+  const _ElevationSection();
+
+  @override
+  Widget build(BuildContext context) {
+    return BlocSelector<MapBloc, MapNavigationState, List<RoutePoint>>(
+      selector: elevationProfilePointsFor,
+      builder: (context, points) => ElevationProfileControl(points: points),
+    );
+  }
+}
+
+class _GpsMetrics extends StatefulWidget {
+  const _GpsMetrics();
+
+  @override
+  State<_GpsMetrics> createState() => _GpsMetricsState();
+}
+
+class _GpsMetricsState extends State<_GpsMetrics> {
+  List<RoutePoint>? _tablePoints;
+  ActivityProfile? _tableProfile;
+  _RouteProgressTable? _table;
+
+  _RouteProgressTable _tableFor(
+    List<RoutePoint> points,
+    ActivityProfile profile,
+  ) {
+    if (!identical(points, _tablePoints) || profile != _tableProfile) {
+      _tablePoints = points;
+      _tableProfile = profile;
+      _table = _RouteProgressTable(points, profile);
+    }
+    return _table!;
+  }
+
+  Widget _row(
+    double distance,
+    double ascent,
+    double descent, {
+    required double? speedMps,
+    required double? altitude,
+    required bool showRouteStats,
+  }) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceAround,
+          children: [
+            GpsMetric(
+              label: 'Geschwindigkeit',
+              value: speedMps == null
+                  ? '--'
+                  : '${SpeedCalculator.toKmh(speedMps).toStringAsFixed(1)} km/h',
+              highlighted: true,
+            ),
+            GpsMetric(
+              label: 'Höhe',
+              value: altitude == null ? '--' : '${altitude.toStringAsFixed(0)} m',
+              highlighted: true,
+            ),
+          ],
+        ),
+        if (showRouteStats) ...[
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceAround,
+            children: [
+              GpsMetric(label: 'Strecke', value: _formatDistance(distance)),
+              GpsMetric(
+                label: 'Bergauf',
+                value: '${ascent.toStringAsFixed(0)} m',
+              ),
+              GpsMetric(
+                label: 'Bergab',
+                value: '${descent.toStringAsFixed(0)} m',
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return BlocBuilder<MapBloc, MapNavigationState>(
+      // Nur neu bauen, wenn sich etwas ändert, das hier angezeigt wird.
+      buildWhen: (p, c) =>
+          !identical(
+            p.remainingLoadedRoutePoints,
+            c.remainingLoadedRoutePoints,
+          ) ||
+          p.isRouteLoaded != c.isRouteLoaded ||
+          p.isRecording != c.isRecording ||
+          p.activityModel != c.activityModel ||
+          p.currentPosition?.speedMps != c.currentPosition?.speedMps ||
+          p.currentPosition?.alt != c.currentPosition?.alt ||
+          p.routeStats.totalDistance != c.routeStats.totalDistance ||
+          p.routeStats.totalAscent != c.routeStats.totalAscent ||
+          p.routeStats.totalDescent != c.routeStats.totalDescent,
+      builder: (context, state) {
+        final position = state.currentPosition;
+        final routePoints = state.remainingLoadedRoutePoints;
+        final reviewingRoute =
+            state.isRouteLoaded && !state.isRecording && routePoints.isNotEmpty;
+
+        if (!reviewingRoute) {
+          return _row(
             state.routeStats.totalDistance,
             state.routeStats.totalAscent,
             state.routeStats.totalDescent,
-            );
-            return Material(
-              elevation: 10,
-              color: MapUiStyles.panel,
-              borderRadius: MapUiStyles.pillRadius,
-              clipBehavior: Clip.antiAlias,
-              child: CustomScrollView(
-                controller: scrollController,
-                slivers: [
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 20, 16, 12),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceAround,
-                        children: [
-                          GpsMetric(
-                            label: 'Distance',
-                            value: _formatDistance(distance),
-                          ),
-                          GpsMetric(
-                            label: 'Ascent',
-                            value: '${ascent.toStringAsFixed(0)} m',
-                            highlighted: true,
-                          ),
-                          GpsMetric(
-                            label: 'Descent',
-                            value: '${descent.toStringAsFixed(0)} m',
-                            highlighted: true,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 5, bottom: 3),
-                      child: ElevationProfileControl(points: routePoints),
-                    ),
-                  ),
-                ],
-              ),
+            speedMps: position?.speedMps,
+            altitude: position?.alt,
+            showRouteStats: state.isRecording,
+          );
+        }
+
+        final table = _tableFor(
+          routePoints,
+          ActivityProfile.of(state.activityModel),
+        );
+        return BlocSelector<FlutterMapViewCubit, FlutterMapViewState, int>(
+          selector: (viewState) => viewState.selectedRoutePointIndex,
+          builder: (context, index) {
+            final i = index.clamp(0, routePoints.length - 1);
+            return _row(
+              table.distance[i],
+              table.ascent[i],
+              table.descent[i],
+              speedMps: position?.speedMps,
+              altitude: position?.alt,
+              showRouteStats: state.isRecording,
             );
           },
         );
@@ -540,3 +771,47 @@ class GpsInfoSheet extends StatelessWidget {
   }
 }
 
+class _TileSourceIndicator extends StatelessWidget {
+  const _TileSourceIndicator();
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<TileSource?>(
+      valueListenable: context.read<MapBloc>().tileProvider.tileSource,
+      builder: (context, tileSource, _) {
+        final icon = switch (tileSource) {
+          TileSource.cache => Icons.cloud_off,
+          TileSource.online => Icons.cloud_done,
+          TileSource.unavailable => Icons.cloud_off,
+          null => Icons.cloud_queue,
+        };
+        final color = switch (tileSource) {
+          TileSource.cache => Colors.black,
+          TileSource.online => Colors.blue,
+          TileSource.unavailable => Colors.red,
+          null => Colors.grey,
+        };
+        final message = switch (tileSource) {
+          TileSource.cache => 'Letzte Kartenkachel aus dem Cache geladen',
+          TileSource.online => 'Letzte Kartenkachel aus dem Internet geladen',
+          TileSource.unavailable =>
+            'Letzte Kartenkachel weder im Cache noch online verfügbar',
+          null => 'Kartenkacheln werden geladen',
+        };
+
+        return Tooltip(
+          message: message,
+          child: Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(shape: BoxShape.circle),
+            child: Transform.translate(
+              offset: const Offset(0, 3),
+              child: Icon(icon, color: color, size: 22),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:be_on_top/domainlayer/outdoorRouteGeometry.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
@@ -44,6 +45,9 @@ class ViaFerrataRoute {
     required this.points,
     required this.tags,
     required this.distanceMeters,
+    this.sections = const [],
+    this.hasStart = true,
+    this.hasEnd = true,
   });
 
   final String osmId;
@@ -51,6 +55,9 @@ class ViaFerrataRoute {
   final List<ViaFerrataPoint> points;
   final Map<String, String> tags;
   final double distanceMeters;
+  final List<OutdoorRouteSection> sections;
+  final bool hasStart;
+  final bool hasEnd;
 
   String? get difficulty =>
       tags['via_ferrata:scale'] ??

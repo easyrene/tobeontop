@@ -9,6 +9,8 @@ enum RouteStatus {
   importFailed,
   externalRouteImported,
   externalRouteImportFailed,
+  routeSaveFailed,
+  routeDeleteFailed,
 }
 
 class RouteState extends BaseState {

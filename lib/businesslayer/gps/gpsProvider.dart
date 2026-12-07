@@ -1,13 +1,14 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:be_on_top/domainlayer/fustionUpdate.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:be_on_top/ui/gps/movementdetector.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
 
-import 'GPSFusionService.dart';
+import 'gpsFusionService.dart';
 class GPSProvider {
 
   late final LocationSettings locationSettings;
@@ -106,8 +107,6 @@ class GPSProvider {
     if (!foregroundStatus.isGranted) {
       return false; // user denied foreground — no point asking for background
     }
-
-    // Step 2: now request background, as a separate call.
     final backgroundStatus = await Permission.locationAlways.request();
     return backgroundStatus.isGranted;
   }

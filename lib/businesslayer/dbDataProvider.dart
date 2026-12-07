@@ -2,6 +2,7 @@ import 'package:be_on_top/domainlayer/configuration.dart';
 import 'package:be_on_top/domainlayer/route.dart';
 import 'package:be_on_top/domainlayer/routePoint.dart';
 import 'package:be_on_top/domainlayer/routeResult.dart';
+import 'package:be_on_top/domainlayer/overpassPeak.dart';
 import 'package:be_on_top/domainlayer/user.dart';
 import 'package:be_on_top/domainlayer/waypoint.dart';
 import 'package:be_on_top/objectbox.g.dart';
@@ -20,6 +21,7 @@ class DBDataProvider {
   Box<RoutePoint> routePointBox;
   Box<Waypoint> waypointBox;
   Box<User> userBox;
+  Box<OverpassPeak> overpassPeakBox;
 
   DBDataProvider.withStore(this.store)
     : routeBox = store.box<Route>(),
@@ -27,7 +29,8 @@ class DBDataProvider {
       routeResult = store.box<RouteResult>(),
       routePointBox = store.box<RoutePoint>(),
       waypointBox = store.box<Waypoint>(),
-      userBox = store.box<User>();
+      userBox = store.box<User>(),
+      overpassPeakBox = store.box<OverpassPeak>();
 
   static Future<DBDataProvider> create(bool memory) async {
     final docsDir = await getApplicationDocumentsDirectory();
