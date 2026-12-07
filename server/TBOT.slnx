@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="TBOT/TBOT.csproj" />
+  <Project Path="TBOT.Tests/TBOT.Tests.csproj" />
+</Solution>
