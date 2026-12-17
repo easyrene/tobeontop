@@ -5,15 +5,25 @@ class GpsMetric extends StatelessWidget {
   const GpsMetric({
     required this.label,
     required this.value,
-    this.highlighted = false,
+    this.highlighted = 0,
   });
 
   final String label;
   final String value;
-  final bool highlighted;
+  final int highlighted;
 
   @override
   Widget build(BuildContext context) {
+    TextStyle style;
+    if (highlighted == 0) {
+      style = MapUiStyles.metricLabel;
+    }
+    else if (highlighted == 1) {
+      style = MapUiStyles.highlightedMetricLabel;
+    }
+    else {
+      style = MapUiStyles.mediumMetricLabel;
+    }
     return Expanded(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -21,9 +31,7 @@ class GpsMetric extends StatelessWidget {
           Text(
             label,
             textAlign: TextAlign.center,
-            style: highlighted
-                ? MapUiStyles.highlightedMetricLabel
-                : MapUiStyles.metricLabel,
+            style: style,
           ),
           const SizedBox(height: 2),
           Text(

@@ -27,29 +27,29 @@ const List<RoutePoint> _noPoints = <RoutePoint>[];
 
 /// Verbleibende Punkte der geladenen Route (leer, wenn keine geladen ist).
 List<RoutePoint> _loadedPoints(MapNavigationState s) =>
-    s.isRouteLoaded ? s.remainingLoadedRoutePoints : _noPoints;
+    s.isRouteLoaded ? s.loadedRoutePoints : _noPoints;
 
 /// Feste Endpunkte der geladenen Route, unabhängig vom Tracking-Fortschritt.
-List<RoutePoint> _routeEndpointPoints(MapNavigationState s) => s.isRouteLoaded
-    ? s.routeResult?.routePoints ?? s.remainingLoadedRoutePoints
-    : _noPoints;
+List<RoutePoint> _routeEndpointPoints(MapNavigationState s) =>
+    s.isRouteLoaded ? s.loadedRoutePoints : _noPoints;
 
 /// Punkte, für die Richtungspfeile gezeichnet werden (nur beim Ansehen).
-List<RoutePoint> _directionPoints(MapNavigationState s) =>
-    s.isRouteLoaded && !s.isRecording && s.remainingLoadedRoutePoints.length > 1
-    ? s.remainingLoadedRoutePoints
-    : _noPoints;
+List<RoutePoint> _directionPoints(MapNavigationState s) {
+  if (!s.isRouteLoaded || s.showRecordedElevation) return _noPoints;
+  final points = s.loadedRoutePoints;
+  return points.length > 1 ? points : _noPoints;
+}
 
 RoutePoint? _recordingStart(MapNavigationState s) =>
     s.isRecording && s.recordedRoutePoints.isNotEmpty
-    ? s.recordedRoutePoints.first
-    : null;
+        ? s.recordedRoutePoints.first
+        : null;
 
 /// Eine geladene Route wird angesehen (nicht aufgezeichnet).
 bool _isReviewing(MapNavigationState s) =>
     s.isRouteLoaded &&
-    !s.isRecording &&
-    s.remainingLoadedRoutePoints.isNotEmpty;
+        !s.showRecordedElevation &&
+        s.loadedRoutePoints.any((point) => point.hasValidCoordinates);
 
 class OverlayFactory {
   static const double _routeEndpointOverlapDistanceMeters = 1;
@@ -71,7 +71,7 @@ class OverlayFactory {
           // Weniger Kacheln im Speicher halten und fehlgeschlagene nicht cachen.
           keepBuffer: 1,
           evictErrorTileStrategy:
-              EvictErrorTileStrategy.notVisibleRespectMargin,
+          EvictErrorTileStrategy.notVisibleRespectMargin,
         ),
       const _TrackingPolylineOverlay(),
       const _RoutePolylineOverlay(),
@@ -85,26 +85,46 @@ class OverlayFactory {
     ];
   }
 
+  /// Normalisiert den Heading auf 0..360. Ungültige Werte (NaN, Infinity)
+  /// ergeben 0, damit `Transform.rotate` nicht fehlschlägt.
   static double markerRotationDegreesFromHeading(double headingDegrees) {
+    if (!headingDegrees.isFinite) return 0.0;
     return ((headingDegrees % 360.0) + 360.0) % 360.0;
   }
 
   static List<Polyline> buildRoutePolylines(List<RoutePoint> routePoints) {
     if (routePoints.length < 2) return const [];
-    return [
-      Polyline(
-        points: [for (final p in routePoints) LatLng(p.latitude, p.longitude)],
-        strokeWidth: 5,
-        color: Colors.red,
-      ),
-    ];
+    final polylines = <Polyline>[];
+    var segment = <LatLng>[];
+    void addSegment() {
+      if (segment.length >= 2) {
+        polylines.add(
+          Polyline(points: segment, strokeWidth: 5, color: Colors.red),
+        );
+      }
+      segment = <LatLng>[];
+    }
+
+    for (final point in routePoints) {
+      if (!point.hasValidCoordinates) {
+        addSegment();
+        continue;
+      }
+      if (point.startsNewTrackSegment) addSegment();
+      segment.add(LatLng(point.latitude, point.longitude));
+    }
+    addSegment();
+    return polylines;
   }
 
   static List<Marker> buildRouteEndpointMarkers(List<RoutePoint> routePoints) {
-    if (routePoints.isEmpty) return const [];
+    final validPoints = routePoints
+        .where((point) => point.hasValidCoordinates)
+        .toList(growable: false);
+    if (validPoints.isEmpty) return const [];
 
-    final first = routePoints.first;
-    final last = routePoints.last;
+    final first = validPoints.first;
+    final last = validPoints.last;
     final endpointsOverlap =
         Geolocator.distanceBetween(
           first.latitude,
@@ -112,29 +132,27 @@ class OverlayFactory {
           last.latitude,
           last.longitude,
         ) <
-        _routeEndpointOverlapDistanceMeters;
+            _routeEndpointOverlapDistanceMeters;
     return [
       _buildRouteEndpointMarker(
         first,
         Intl.message('S', name: 'routeStartMarker'),
         Colors.green.shade700,
         horizontalOffset: endpointsOverlap ? -18 : 0,
-        verticalOffset: -50,
       ),
       _buildRouteEndpointMarker(
         last,
         Intl.message('Z', name: 'routeDestinationMarker'),
         Colors.red.shade700,
         horizontalOffset: endpointsOverlap ? 18 : 0,
-        verticalOffset: 0,
       ),
     ];
   }
 
   static List<Marker> buildRouteWaypointMarkers(
-    Iterable<RoutePoint> routePoints, {
-    ValueChanged<Waypoint>? onTap,
-  }) {
+      Iterable<RoutePoint> routePoints, {
+        ValueChanged<Waypoint>? onTap,
+      }) {
     final markers = <Marker>[];
     final seenWaypoints = <String>{};
     for (final routePoint in routePoints) {
@@ -148,7 +166,8 @@ class OverlayFactory {
             point: LatLng(waypoint.latitude, waypoint.longitude),
             width: 40,
             height: 40,
-            alignment: Alignment.bottomCenter,
+            // Marker liegt komplett über der Koordinate: Unterkante = Punkt.
+            alignment: Alignment.topCenter,
             child: SizedBox(
               width: 40,
               height: 40,
@@ -162,6 +181,8 @@ class OverlayFactory {
                     child: Material(
                       color: Colors.transparent,
                       child: Transform.translate(
+                        // Gleicht den Innenrand des Icons aus, damit die
+                        // Pinspitze genau auf der Unterkante sitzt.
                         offset: const Offset(0, 3),
                         child: Icon(
                           Icons.location_on,
@@ -199,6 +220,11 @@ class OverlayFactory {
     for (var index = 1; index < routePoints.length; index++) {
       final start = routePoints[index - 1];
       final end = routePoints[index];
+      if (!start.hasValidCoordinates ||
+          !end.hasValidCoordinates ||
+          end.startsNewTrackSegment) {
+        continue;
+      }
       final distance = Geolocator.distanceBetween(
         start.latitude,
         start.longitude,
@@ -243,29 +269,31 @@ class OverlayFactory {
 
       final segment = segments[segmentIndex];
       final fraction =
-          ((targetDistance - distanceBeforeSegment) / segment.length)
-              .clamp(0.0, 1.0)
-              .toDouble();
+      ((targetDistance - distanceBeforeSegment) / segment.length)
+          .clamp(0.0, 1.0)
+          .toDouble();
       final latitude =
           segment.start.latitude +
-          (segment.end.latitude - segment.start.latitude) * fraction;
+              (segment.end.latitude - segment.start.latitude) * fraction;
       final longitude =
           segment.start.longitude +
-          (segment.end.longitude - segment.start.longitude) * fraction;
+              (segment.end.longitude - segment.start.longitude) * fraction;
       markers.add(
         Marker(
           point: LatLng(latitude, longitude),
           width: 24,
           height: 24,
-          child: Transform.rotate(
-            angle: segment.bearing * math.pi / 180,
-            child: Transform.scale(
-              scaleX: 0.8,
-              child: const Icon(
-                Icons.navigation,
-                color: Colors.white,
-                size: 14,
-                shadows: [Shadow(color: Colors.black54, blurRadius: 2)],
+          child: Center(
+            child: Transform.rotate(
+              angle: segment.bearing * math.pi / 180,
+              child: Transform.scale(
+                scaleX: 0.8,
+                child: const Icon(
+                  Icons.navigation,
+                  color: Colors.white,
+                  size: 14,
+                  shadows: [Shadow(color: Colors.black54, blurRadius: 2)],
+                ),
               ),
             ),
           ),
@@ -276,21 +304,23 @@ class OverlayFactory {
   }
 
   static Marker _buildRouteEndpointMarker(
-    RoutePoint point,
-    String label,
-    Color color, {
-    required double horizontalOffset,
-    required double verticalOffset,
-  }) {
+      RoutePoint point,
+      String label,
+      Color color, {
+        required double horizontalOffset,
+      }) {
     return Marker(
       point: LatLng(point.latitude, point.longitude),
       width: 58,
       height: 58,
-      alignment: Alignment.bottomCenter,
+      // Pinspitze (Unterkante des Markers) liegt auf der Koordinate.
+      alignment: Alignment.topCenter,
       child: Transform.translate(
-        offset: Offset(horizontalOffset, verticalOffset),
+        offset: Offset(horizontalOffset, 0),
+        // 58x58 wie bisher (vorher durch die engen Marker-Constraints erzwungen),
+        // darauf ist die Pin-Form im Painter ausgelegt.
         child: SizedBox(
-          width: 40,
+          width: 58,
           height: 58,
           child: CustomPaint(
             painter: _RouteEndpointPinPainter(color),
@@ -323,9 +353,9 @@ class OverlayFactory {
   }
 
   static Marker _buildSelectedPointMarker(
-    RoutePoint point,
-    ValueChanged<PointerMoveEvent> onPointerMove,
-  ) {
+      RoutePoint point,
+      ValueChanged<PointerMoveEvent> onPointerMove,
+      ) {
     return Marker(
       point: LatLng(point.latitude, point.longitude),
       width: 24,
@@ -333,27 +363,31 @@ class OverlayFactory {
       child: RawGestureDetector(
         gestures: {
           EagerGestureRecognizer:
-              GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
-                EagerGestureRecognizer.new,
+          GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+            EagerGestureRecognizer.new,
                 (recognizer) {},
-              ),
+          ),
         },
         child: Listener(
           behavior: HitTestBehavior.deferToChild,
           onPointerMove: onPointerMove,
-          child: Container(
-            width: 18,
-            height: 18,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: Colors.blue,
-              border: Border.all(color: Colors.white, width: 2),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.3),
-                  blurRadius: 4,
-                ),
-              ],
+          // Center: Marker gibt enge Constraints vor, ohne Center würde der
+          // Kreis auf 24 px aufgezogen statt 18 px zu bleiben.
+          child: Center(
+            child: Container(
+              width: 18,
+              height: 18,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.blue,
+                border: Border.all(color: Colors.white, width: 2),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.3),
+                    blurRadius: 4,
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -362,10 +396,10 @@ class OverlayFactory {
   }
 
   static Marker _buildPositionArrowMarker(
-    double lat,
-    double lon,
-    double headingDegrees,
-  ) {
+      double lat,
+      double lon,
+      double headingDegrees,
+      ) {
     return Marker(
       point: LatLng(lat, lon),
       width: 56,
@@ -374,33 +408,33 @@ class OverlayFactory {
         angle: markerRotationDegreesFromHeading(headingDegrees) * math.pi / 180,
         child: Stack(
           alignment: Alignment.center,
+          clipBehavior: Clip.none,
           children: [
+            // Kreis in der Mitte: Rotationszentrum = echte Position.
+            Container(
+              width: 26,
+              height: 26,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.blue,
+                border: Border.all(color: Colors.white, width: 2),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.3),
+                    blurRadius: 4,
+                  ),
+                ],
+              ),
+            ),
+            // Pfeil sitzt oberhalb des Kreises. Bei Bedarf `top` feinjustieren.
             const Positioned(
-              top: 0,
+              top: -8,
               child: Stack(
                 alignment: Alignment.center,
                 children: [
                   Icon(Icons.arrow_drop_up, color: Colors.white, size: 43),
                   Icon(Icons.arrow_drop_up, color: Colors.blue, size: 34),
                 ],
-              ),
-            ),
-            Positioned(
-              bottom: 1,
-              child: Container(
-                width: 26,
-                height: 26,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: Colors.blue,
-                  border: Border.all(color: Colors.white, width: 2),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.3),
-                      blurRadius: 4,
-                    ),
-                  ],
-                ),
               ),
             ),
           ],
@@ -420,19 +454,21 @@ class OverlayFactory {
       point: position,
       width: 56,
       height: 56,
-      child: Container(
-        width: 26,
-        height: 26,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: color,
-          border: Border.all(color: Colors.white, width: 2),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.3),
-              blurRadius: 4,
-            ),
-          ],
+      child: Center(
+        child: Container(
+          width: 26,
+          height: 26,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: color,
+            border: Border.all(color: Colors.white, width: 2),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.3),
+                blurRadius: 4,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -511,7 +547,7 @@ class _AccuracyCircleOverlay extends StatelessWidget {
   Widget build(BuildContext context) {
     return BlocBuilder<MapBloc, MapNavigationState>(
       buildWhen: (p, c) =>
-          p.currentPosition?.lat != c.currentPosition?.lat ||
+      p.currentPosition?.lat != c.currentPosition?.lat ||
           p.currentPosition?.lon != c.currentPosition?.lon ||
           p.currentPosition?.horizontalAccuracyMeters !=
               c.currentPosition?.horizontalAccuracyMeters,
@@ -575,7 +611,7 @@ class _RouteEndpointOverlay extends StatelessWidget {
   Widget build(BuildContext context) {
     return BlocBuilder<MapBloc, MapNavigationState>(
       buildWhen: (p, c) =>
-          !identical(_routeEndpointPoints(p), _routeEndpointPoints(c)),
+      !identical(_routeEndpointPoints(p), _routeEndpointPoints(c)),
       builder: (context, state) {
         final points = _routeEndpointPoints(state);
         if (points.isEmpty) return const SizedBox.shrink();
@@ -614,7 +650,7 @@ class _RouteWaypointOverlay extends StatelessWidget {
       selector: (state) => state.waypointRevision,
       builder: (context, _) => BlocBuilder<MapBloc, MapNavigationState>(
         buildWhen: (p, c) =>
-            p.showRouteWaypoints != c.showRouteWaypoints ||
+        p.showRouteWaypoints != c.showRouteWaypoints ||
             (c.showRouteWaypoints &&
                 (!identical(p.routeResult, c.routeResult) ||
                     !identical(
@@ -625,9 +661,7 @@ class _RouteWaypointOverlay extends StatelessWidget {
         builder: (context, state) {
           if (!state.showRouteWaypoints) return const SizedBox.shrink();
           // Ohne Zwischenlisten: die Punkte werden nur durchlaufen.
-          final loaded =
-              state.routeResult?.routePoints ??
-              state.remainingLoadedRoutePoints;
+          final loaded = state.loadedRoutePoints;
           final markers = OverlayFactory.buildRouteWaypointMarkers(
             loaded.followedBy(state.recordedRoutePoints),
             onTap: (waypoint) =>
@@ -654,23 +688,27 @@ class _PositionMarkerOverlay extends StatelessWidget {
       buildWhen: (p, c) {
         if (_isReviewing(p) != _isReviewing(c)) return true;
         if (_isReviewing(c)) {
-          return !identical(
-            p.remainingLoadedRoutePoints,
-            c.remainingLoadedRoutePoints,
-          );
+          return !identical(p.routeResult, c.routeResult) ||
+              !identical(
+                p.remainingLoadedRoutePoints,
+                c.remainingLoadedRoutePoints,
+              ) ||
+              p.isRecording != c.isRecording ||
+              p.showRecordedElevation != c.showRecordedElevation;
         }
+
         return p.currentPosition?.lat != c.currentPosition?.lat ||
             p.currentPosition?.lon != c.currentPosition?.lon ||
             p.currentPosition?.heading != c.currentPosition?.heading;
       },
       builder: (context, state) {
         if (_isReviewing(state)) {
-          final points = state.remainingLoadedRoutePoints;
+          final points = state.loadedRoutePoints;
           return BlocSelector<FlutterMapViewCubit, FlutterMapViewState, int>(
             selector: (viewState) => viewState.selectedRoutePointIndex,
             builder: (context, index) {
               final selected =
-                  points[index.clamp(0, points.length - 1).toInt()];
+              points[index.clamp(0, points.length - 1).toInt()];
               return MarkerLayer(
                 markers: [
                   OverlayFactory._buildSelectedPointMarker(

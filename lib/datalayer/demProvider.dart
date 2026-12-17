@@ -52,7 +52,26 @@ class DemProvider {
     final lonI = lon.floor();
     final tile = _tile(latI, lonI);
     if (tile == null) return null;
+    return _interpolate(tile, lat, lon, latI, lonI);
+  }
 
+  /// Debug-Replays können lokal vorhandene Kacheln lesen, ohne den Cache der
+  /// Aufzeichnung zu verändern (insbesondere keine fehlenden Kacheln merken).
+  double? elevationUncached(double lat, double lon) {
+    final base = dir;
+    if (base == null) return null;
+    final latI = lat.floor();
+    final lonI = lon.floor();
+    final tile = _openTile(File('$base/${demTileName(latI, lonI)}.hgt'));
+    if (tile == null) return null;
+    try {
+      return _interpolate(tile, lat, lon, latI, lonI);
+    } finally {
+      tile.close();
+    }
+  }
+
+  double? _interpolate(_Tile tile, double lat, double lon, int latI, int lonI) {
     final steps = tile.n - 1;
     final row = (latI + 1 - lat) * steps; // 0 = Nordrand
     final col = (lon - lonI) * steps;

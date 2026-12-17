@@ -36,16 +36,15 @@ final List<Destination> destinations = <Destination>[
     Icon(Icons.photo_camera),
   ),
   Destination(
-    Intl.message('Umgebung erkunden', name: 'exploreSurroundings'),
-    Icon(Icons.landscape),
-    Icon(Icons.landscape),
-  ),
-  Destination(
     Intl.message('Routen', name: 'routes'),
     Icon(Icons.route),
     Icon(Icons.route),
   ),
   Destination(
+    Intl.message('Umgebung erkunden', name: 'exploreSurroundings'),
+    Icon(Icons.landscape),
+    Icon(Icons.landscape),
+  ), Destination(
     'Gipfelbuch',
     Icon(Icons.menu_book_outlined),
     Icon(Icons.menu_book),

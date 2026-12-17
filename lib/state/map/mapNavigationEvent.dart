@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:be_on_top/domainlayer/fustionUpdate.dart';
 import 'package:be_on_top/domainlayer/routePoint.dart';
 import 'package:be_on_top/domainlayer/routeStats.dart';
@@ -66,13 +68,18 @@ class SwitchRecording extends MapEvent {
 }
 
 class SaveRecordedTrack extends MapEvent {
-  const SaveRecordedTrack(this.name, {this.saveOnline = false});
+  const SaveRecordedTrack(
+    this.name, {
+    this.saveOnline = false,
+    this.saveOffline,
+  });
 
   final String name;
   final bool saveOnline;
+  final bool? saveOffline;
 
   @override
-  List<Object?> get props => [name, saveOnline];
+  List<Object?> get props => [name, saveOnline, saveOffline];
 }
 
 class DiscardRecordedTrack extends MapEvent {
@@ -101,7 +108,15 @@ class StopGPSUpdate extends MapEvent {
   final bool exitApplication;
 }
 
-class Debug extends MapEvent {}
+class Debug extends MapEvent {
+  const Debug({this.asset, this.gpx});
+
+  final String? asset;
+  final Uint8List? gpx;
+
+  @override
+  List<Object?> get props => [asset, gpx];
+}
 
 class MapReady extends MapEvent {}
 
@@ -125,12 +140,14 @@ class AddMissing extends MapEvent {
     this.points,
     this.recPoints,
     this.routeStats,
-    this.remainingLoadedRoutePoints,
-  );
+    this.remainingLoadedRoutePoints, {
+    this.position,
+  });
   final List<RoutePoint> points;
   final List<LatLng> recPoints;
   final RouteStats routeStats;
   final List<RoutePoint> remainingLoadedRoutePoints;
+  final FusionUpdate? position;
 }
 
 class PositionUpdate extends MapEvent {

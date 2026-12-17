@@ -44,7 +44,8 @@ class TrackingProgress {
       descent = s.totalDescent,
       highest = s.highestPoint,
       lowest = s.lowestPoint,
-      hasElevation = s.hasElevation || s.highestPoint != 0 || s.lowestPoint != 0;
+      hasElevation =
+          s.hasElevation || s.highestPoint != 0 || s.lowestPoint != 0;
 
   FusionUpdate? position;
   int movementDuration;
@@ -53,6 +54,42 @@ class TrackingProgress {
   bool hasElevation;
   final newTrack = <LatLng>[];
   final newPoints = <RoutePoint>[];
+}
+
+class TrackingProcessDiagnostics {
+  final Map<String, int> counts = {};
+  final Map<String, List<String>> _samples = {};
+
+  void record(String reason, FusionUpdate update, {String? detail}) {
+    counts.update(reason, (count) => count + 1, ifAbsent: () => 1);
+    final samples = _samples.putIfAbsent(reason, () => []);
+    if (samples.length < 12) {
+      samples.add(
+        'id=${update.id}, eventTimeMs=${update.time}, '
+        'measurementTimeMs=${update.gpsMeasurementTimeMs}, '
+        'measurementElapsedMs=${update.gpsMeasurementElapsedMs}, '
+        'measurementElapsedNanos=${update.gpsMeasurementElapsedNanos}, '
+        'gps=${update.isGpsUpdate}, mock=${update.isMock}, '
+        'lat=${update.lat}, lon=${update.lon}, accuracy=${update.horizontalAccuracyMeters}, '
+        'alt=${update.alt}'
+        '${detail == null ? '' : ', $detail'}',
+      );
+    }
+  }
+
+  int count(String reason) => counts[reason] ?? 0;
+
+  String get summary => [
+    for (final entry in counts.entries) '${entry.key}=${entry.value}',
+  ].join(', ');
+
+  Iterable<String> get sampleLines sync* {
+    for (final entry in _samples.entries) {
+      for (final sample in entry.value) {
+        yield '[GPS resume] ${entry.key}: $sample';
+      }
+    }
+  }
 }
 
 /// Statistik eines geladenen Tracks.
@@ -74,34 +111,56 @@ class RouteElevationProgress {
        descent = List<double>.filled(points.length, 0.0) {
     _ElevationFilter newFilter(String? source) => _ElevationFilter(
       profile: profile,
-      windowSize: source == 'dem' ? profile.demMedianWindow : profile.altMedianWindow,
+      windowSize: source == 'dem'
+          ? profile.demMedianWindow
+          : profile.altMedianWindow,
     );
     var filter = newFilter(points.firstOrNull?.elevationSource);
     double? reference;
     final anchors = <(int, double)>[];
     final firstSource = points.firstOrNull?.elevationSource;
-    var continuous = closeLoop && (firstSource == 'gpx' || firstSource == 'gps' || firstSource == 'dem');
+    var continuous =
+        closeLoop &&
+        (firstSource == 'gpx' || firstSource == 'gps' || firstSource == 'dem');
+    int? previousPointTimeNanos;
+    int? previousFilterTimeNanos;
     for (var i = 0; i < points.length; i++) {
       final point = points[i];
+      final pointTimeNanos = point.time.microsecondsSinceEpoch * 1000;
+      final filterTimeNanos = pointTimeNanos == previousPointTimeNanos
+          ? previousFilterTimeNanos! + 1
+          : pointTimeNanos;
+      previousPointTimeNanos = pointTimeNanos;
+      previousFilterTimeNanos = filterTimeNanos;
       final source = point.elevationSource;
       final previous = i > 0 ? points[i - 1] : null;
-      final sourceChanged = previous != null && source != previous.elevationSource;
-      final elapsed = previous == null ? Duration.zero : point.time.difference(previous.time);
+      final sourceChanged =
+          previous != null && source != previous.elevationSource;
+      final elapsed = previous == null
+          ? Duration.zero
+          : point.time.difference(previous.time);
       final gap = elapsed > const Duration(seconds: 10);
       final segmentBreak = previous != null && point.startsNewTrackSegment;
-      final reordered = previous != null && elapsed.isNegative &&
-          (source != 'gpx' || elapsed.abs() > const Duration(seconds: 1) ||
-              _distance(point, previous) > TrackingEngine.minMovementThreshold);
+      final reordered =
+          previous != null &&
+          elapsed.isNegative &&
+          (source != 'gpx' ||
+              elapsed.abs() > const Duration(seconds: 1) ||
+              (point.hasValidCoordinates &&
+                  previous.hasValidCoordinates &&
+                  _distance(point, previous) >
+                      TrackingEngine.minMovementThreshold));
       if (segmentBreak || gap || sourceChanged || reordered) {
         continuous = false;
       }
       ascent[i] = i == 0 ? 0 : ascent[i - 1];
       descent[i] = i == 0 ? 0 : descent[i - 1];
-      if (sourceChanged || ((segmentBreak || gap) && (source == 'gps' || source == 'dem'))) {
+      if (sourceChanged ||
+          ((segmentBreak || gap) && (source == 'gps' || source == 'dem'))) {
         reference = null;
         filter = newFilter(source);
       }
-      if (!point.altitude.isFinite || !point.latitude.isFinite || !point.longitude.isFinite) {
+      if (!point.altitude.isFinite || !point.hasValidCoordinates) {
         continuous = false;
         reference = null;
         filter = newFilter(source);
@@ -111,7 +170,7 @@ class RouteElevationProgress {
         point.altitude,
         latitude: point.latitude,
         longitude: point.longitude,
-        timeMs: point.time.millisecondsSinceEpoch,
+        timeNanos: filterTimeNanos,
       );
       if (filtered == null) continue;
       elevation[i] = filtered;
@@ -121,7 +180,9 @@ class RouteElevationProgress {
         if (continuous) anchors.add((i, filtered));
       }
       final difference = filtered - reference;
-      final hysteresis = source == 'dem' ? profile.demHysteresisMeters : profile.altHysteresisMeters;
+      final hysteresis = source == 'dem'
+          ? profile.demHysteresisMeters
+          : profile.altHysteresisMeters;
       if (difference.abs() >= hysteresis) {
         if (difference > 0) {
           ascent[i] += difference;
@@ -134,7 +195,8 @@ class RouteElevationProgress {
     }
     if (continuous) {
       final h = points.first.elevationSource == 'dem'
-          ? profile.demHysteresisMeters : profile.altHysteresisMeters;
+          ? profile.demHysteresisMeters
+          : profile.altHysteresisMeters;
       _closeLoop(points, anchors, h);
     }
   }
@@ -146,14 +208,27 @@ class RouteElevationProgress {
   final List<double> descent;
 
   static double _distance(RoutePoint a, RoutePoint b) =>
-      Calculator.horizontalDistance(a.latitude, a.longitude, b.latitude, b.longitude);
+      Calculator.horizontalDistance(
+        a.latitude,
+        a.longitude,
+        b.latitude,
+        b.longitude,
+      );
 
-  void _closeLoop(List<RoutePoint> points, List<(int, double)> anchors, double hysteresis) {
+  void _closeLoop(
+    List<RoutePoint> points,
+    List<(int, double)> anchors,
+    double hysteresis,
+  ) {
     const maxEndpointDistance = 15.0;
     const sampleCount = 5;
-    if (points.length < 2 * sampleCount || anchors.isEmpty ||
+    if (points.length < 2 * sampleCount ||
+        anchors.isEmpty ||
         _distance(points.first, points.last) > maxEndpointDistance ||
-        !points.any((point) => _distance(point, points.first) > 4 * maxEndpointDistance)) return;
+        !points.any(
+          (point) => _distance(point, points.first) > 4 * maxEndpointDistance,
+        ))
+      return;
 
     List<double>? endpointSamples(int start, int direction) {
       final samples = <double>[];
@@ -163,9 +238,12 @@ class RouteElevationProgress {
         final point = points[index];
         if (i > 0) pathLength += _distance(point, points[index - direction]);
         if (pathLength > 2 * maxEndpointDistance ||
-            point.time.difference(points[start].time).abs() > const Duration(seconds: 15) ||
+            point.time.difference(points[start].time).abs() >
+                const Duration(seconds: 15) ||
             (point.elevationSource != 'gpx' &&
-                (!point.accuracy.isFinite || point.accuracy <= 0 || point.accuracy > maxEndpointDistance))) {
+                (!point.accuracy.isFinite ||
+                    point.accuracy <= 0 ||
+                    point.accuracy > maxEndpointDistance))) {
           return null;
         }
         samples.add(point.altitude);
@@ -176,27 +254,38 @@ class RouteElevationProgress {
 
     final start = endpointSamples(0, 1);
     final end = endpointSamples(points.length - 1, -1);
-    if (start == null || end == null ||
-        (start[sampleCount ~/ 2] - end[sampleCount ~/ 2]).abs() > hysteresis / 2) return;
+    if (start == null ||
+        end == null ||
+        (start[sampleCount ~/ 2] - end[sampleCount ~/ 2]).abs() >
+            hysteresis / 2)
+      return;
     final pooled = [...start, ...end]..sort();
     final common = (pooled[sampleCount - 1] + pooled[sampleCount]) / 2;
     if ((common - anchors.first.$2).abs() >= hysteresis ||
-        (common - anchors.last.$2).abs() >= hysteresis) return;
+        (common - anchors.last.$2).abs() >= hysteresis)
+      return;
 
     bool preservesLeg(double before, double after) =>
         after.abs() >= hysteresis && before.sign == after.sign;
     if (anchors.length == 2) return;
     if (anchors.length > 2 &&
-        (!preservesLeg(anchors[1].$2 - anchors.first.$2, anchors[1].$2 - common) ||
-         !preservesLeg(anchors.last.$2 - anchors[anchors.length - 2].$2,
-             common - anchors[anchors.length - 2].$2))) return;
+        (!preservesLeg(
+              anchors[1].$2 - anchors.first.$2,
+              anchors[1].$2 - common,
+            ) ||
+            !preservesLeg(
+              anchors.last.$2 - anchors[anchors.length - 2].$2,
+              common - anchors[anchors.length - 2].$2,
+            )))
+      return;
 
     // Nur Endanker korrigieren, keine zusaetzliche Gegenbewegung erzeugen.
     anchors[0] = (0, common);
     if (anchors.length > 1) {
       final (lastIndex, lastHeight) = anchors.last;
       final direction = (lastHeight - anchors[anchors.length - 2].$2).sign;
-      if (lastIndex < points.length - 1 && (common - lastHeight).sign == direction) {
+      if (lastIndex < points.length - 1 &&
+          (common - lastHeight).sign == direction) {
         anchors.add((points.length - 1, common));
       } else {
         anchors[anchors.length - 1] = (lastIndex, common);
@@ -213,7 +302,9 @@ class RouteElevationProgress {
         next++;
       }
       ascent[i] = up;
-      descent[i] = next == anchors.length ? up : down; // eliminate floating-point residue
+      descent[i] = next == anchors.length
+          ? up
+          : down; // eliminate floating-point residue
     }
     elevation[0] = elevation[points.length - 1] = common;
     _loopClosed = true;
@@ -242,15 +333,22 @@ class _ElevationFilter {
   static const double _maxGrade = 2.0;
   static const double _minimumChangeAllowanceMeters = 12.0;
   static const double _maxTimeAllowanceMeters = 20.0;
+  static const double _minimumCandidateProgressMeters = 12.0;
+  static const int _candidateMaxSamples = 8;
+  static const int _candidateMaxGapNanos = 10000000000;
 
   final ActivityProfile profile;
   final int windowSize;
   final List<double> _window = [];
   final List<double> _sortScratch = [];
+  final List<
+    ({double altitude, double latitude, double longitude, int timeNanos})
+  >
+  _altitudeCandidates = [];
   double? _lastAcceptedAltitude;
   double? _lastAcceptedLatitude;
   double? _lastAcceptedLongitude;
-  int? _lastAcceptedTimeMs;
+  int? _lastAcceptedTimeNanos;
   double? _lastFilteredAltitude;
   bool lastInputAccepted = false;
 
@@ -258,7 +356,7 @@ class _ElevationFilter {
     double altitude, {
     required double latitude,
     required double longitude,
-    required int timeMs,
+    required int timeNanos,
   }) {
     lastInputAccepted = false;
     if (!altitude.isFinite ||
@@ -274,15 +372,19 @@ class _ElevationFilter {
     if (previousAltitude != null &&
         previousLatitude != null &&
         previousLongitude != null) {
+      if (_lastAcceptedTimeNanos != null &&
+          timeNanos <= _lastAcceptedTimeNanos!) {
+        return _lastFilteredAltitude ?? previousAltitude;
+      }
       final distance = Calculator.horizontalDistance(
         latitude,
         longitude,
         previousLatitude,
         previousLongitude,
       );
-      final elapsedSeconds = _lastAcceptedTimeMs == null || timeMs <= 0
+      final elapsedSeconds = _lastAcceptedTimeNanos == null || timeNanos <= 0
           ? 0.0
-          : math.max(0, timeMs - _lastAcceptedTimeMs!) / 1000.0;
+          : math.max(0, timeNanos - _lastAcceptedTimeNanos!) / 1e9;
       final allowedChange =
           _minimumChangeAllowanceMeters +
           distance * _maxGrade +
@@ -291,15 +393,122 @@ class _ElevationFilter {
             _maxTimeAllowanceMeters,
           );
       if ((altitude - previousAltitude).abs() > allowedChange) {
+        _considerAltitudeCandidate(
+          altitude: altitude,
+          latitude: latitude,
+          longitude: longitude,
+          timeNanos: timeNanos,
+          baselineAltitude: previousAltitude,
+          baselineLatitude: previousLatitude,
+          baselineLongitude: previousLongitude,
+          baselineTimeNanos: _lastAcceptedTimeNanos,
+        );
         return _lastFilteredAltitude ?? previousAltitude;
       }
     }
 
+    _altitudeCandidates.clear();
+    return _accept(
+      altitude,
+      latitude: latitude,
+      longitude: longitude,
+      timeNanos: timeNanos,
+    );
+  }
+
+  void _considerAltitudeCandidate({
+    required double altitude,
+    required double latitude,
+    required double longitude,
+    required int timeNanos,
+    required double baselineAltitude,
+    required double baselineLatitude,
+    required double baselineLongitude,
+    required int? baselineTimeNanos,
+  }) {
+    final previous = _altitudeCandidates.lastOrNull;
+    final direction = altitude - baselineAltitude;
+    final first = _altitudeCandidates.firstOrNull;
+    final directionSign = first == null
+        ? direction.sign
+        : (first.altitude - baselineAltitude).sign;
+    final elapsedSinceBaseline = baselineTimeNanos == null
+        ? 0.0
+        : (timeNanos - baselineTimeNanos) / 1e9;
+    final baselineDistance = Calculator.horizontalDistance(
+      latitude,
+      longitude,
+      baselineLatitude,
+      baselineLongitude,
+    );
+    final reachable =
+        _minimumChangeAllowanceMeters +
+        baselineDistance * _maxGrade +
+        elapsedSinceBaseline * profile.maxVerticalSpeedMps;
+    if (direction == 0 || direction.abs() > reachable) {
+      _altitudeCandidates.clear();
+      return;
+    }
+
+    if (previous != null) {
+      final intervalNanos = timeNanos - previous.timeNanos;
+      final stepDistance = Calculator.horizontalDistance(
+        latitude,
+        longitude,
+        previous.latitude,
+        previous.longitude,
+      );
+      final stepAllowance =
+          _minimumChangeAllowanceMeters +
+          stepDistance * _maxGrade +
+          math.max(0, intervalNanos) / 1e9 * profile.maxVerticalSpeedMps;
+      final sameDirection = direction != 0 && direction.sign == directionSign;
+      if (intervalNanos <= 0 ||
+          intervalNanos > _candidateMaxGapNanos ||
+          (altitude - previous.altitude).abs() > stepAllowance ||
+          !sameDirection) {
+        _altitudeCandidates.clear();
+      }
+    }
+
+    _altitudeCandidates.add((
+      altitude: altitude,
+      latitude: latitude,
+      longitude: longitude,
+      timeNanos: timeNanos,
+    ));
+    if (_altitudeCandidates.length > _candidateMaxSamples) {
+      _altitudeCandidates.removeAt(0);
+    }
+    if (_altitudeCandidates.length < 3) return;
+
+    final firstCandidate = _altitudeCandidates.first;
+    final progress = (altitude - firstCandidate.altitude) * directionSign;
+    if (progress < _minimumCandidateProgressMeters) return;
+
+    _accept(
+      altitude,
+      latitude: latitude,
+      longitude: longitude,
+      timeNanos: timeNanos,
+      rebaseWindow: true,
+    );
+    _altitudeCandidates.clear();
+  }
+
+  double _accept(
+    double altitude, {
+    required double latitude,
+    required double longitude,
+    required int timeNanos,
+    bool rebaseWindow = false,
+  }) {
     _lastAcceptedAltitude = altitude;
     _lastAcceptedLatitude = latitude;
     _lastAcceptedLongitude = longitude;
-    _lastAcceptedTimeMs = timeMs > 0 ? timeMs : null;
+    _lastAcceptedTimeNanos = timeNanos > 0 ? timeNanos : null;
     lastInputAccepted = true;
+    if (rebaseWindow) _window.clear();
     _window.add(altitude);
     if (_window.length > windowSize) {
       _window.removeRange(0, _window.length - windowSize);
@@ -316,8 +525,12 @@ class _ElevationFilter {
 /// Reine Berechnungslogik für Tracking (Distanz, Höhe, Geschwindigkeit,
 /// Dauer). Kennt weder Bloc noch Widgets und ist dadurch einzeln testbar.
 class TrackingEngine {
-  TrackingEngine({required this.elevationAt, this.onGpsFix, this.compareGpsElevation = false,
-    this.replayElevationAt});
+  TrackingEngine({
+    required this.elevationAt,
+    this.onGpsFix,
+    this.compareGpsElevation = false,
+    this.replayElevationAt,
+  });
 
   static const double minMovementThreshold = 1.0;
   static const int _maxContinuousElevationGapMs = 10000;
@@ -335,12 +548,14 @@ class TrackingEngine {
   final bool compareGpsElevation;
   GpsElevationComparison? _gpsElevationComparison;
   GpsElevationComparisonSnapshot? _lastReplayElevationComparison;
-  ({TrackingEngine engine, TrackingProgress progress, int? runId})? _replayComparison;
+  ({TrackingEngine engine, TrackingProgress progress, int? runId})?
+  _replayComparison;
   int _lastComparisonUpdateId = 0;
 
   GpsElevationComparisonSnapshot? get gpsElevationComparison =>
       (_replayComparison?.engine ?? this)._gpsElevationComparison?.snapshot;
-  GpsElevationComparisonSnapshot? get lastReplayElevationComparison => _lastReplayElevationComparison;
+  GpsElevationComparisonSnapshot? get lastReplayElevationComparison =>
+      _lastReplayElevationComparison;
 
   FusionUpdate? _lastDistancePosition;
   int _speedSampleCount = 0;
@@ -427,10 +642,14 @@ class TrackingEngine {
     Iterable<FusionUpdate> updates, {
     required TrackingProgress initial,
     required TrackingContext context,
+    TrackingProcessDiagnostics? diagnostics,
   }) {
     for (final u in updates) {
+      if (diagnostics != null) {
+        diagnostics.record('received', u);
+      }
       if (compareGpsElevation) _updateReplayComparison(u, context);
-      _step(initial, u, context);
+      _step(initial, u, context, diagnostics: diagnostics);
     }
     return initial;
   }
@@ -442,10 +661,15 @@ class TrackingEngine {
     _lastComparisonUpdateId = fix.id;
     final active = _replayComparison;
     if (active != null && (!fix.isMock || active.runId != fix.gpsReplayRunId)) {
-      _lastReplayElevationComparison = active.engine.gpsElevationComparison ?? _lastReplayElevationComparison;
+      _lastReplayElevationComparison =
+          active.engine.gpsElevationComparison ??
+          _lastReplayElevationComparison;
       _replayComparison = null;
     }
-    if (!fix.isMock || !context.isRecording || context.profile.gpsShadowWindow == null) return;
+    if (!fix.isMock ||
+        !context.isRecording ||
+        context.profile.gpsShadowWindow == null)
+      return;
 
     // Jeder Replay-Lauf hat eigene Orts-, Zeit- und Höhenreferenzen. Die
     // Eingangsgates bleiben gleich, aber der Diagnosepfad bucht keine Tourwerte.
@@ -458,14 +682,26 @@ class TrackingEngine {
   }
 
   /// Verarbeitet genau ein Update.
-  void _step(TrackingProgress p, FusionUpdate u, TrackingContext c, {bool comparisonOnly = false}) {
+  void _step(
+    TrackingProgress p,
+    FusionUpdate u,
+    TrackingContext c, {
+    bool comparisonOnly = false,
+    TrackingProcessDiagnostics? diagnostics,
+  }) {
     // Fehler-Event überspringen
-    if (u.id == 0 && u.time == 0) return;
+    if (u.id == 0 && u.time == 0) {
+      diagnostics?.record('invalidEvent', u);
+      return;
+    }
 
     final last = p.position ?? _lastDistancePosition;
     // Live und Replay verwenden unabhängige Orts- und Zeitreferenzen.
     if ((u.id == 1 && _lastProcessedId != 1) ||
-        (last != null && u.id > last.id && u.id > _lastProcessedId && u.isMock != last.isMock)) {
+        (last != null &&
+            u.id > last.id &&
+            u.id > _lastProcessedId &&
+            u.isMock != last.isMock)) {
       _resetTrackingVariables();
       seedSpeedSamples(0, 0);
       p.position = null;
@@ -473,35 +709,70 @@ class TrackingEngine {
 
     // Bereits verarbeitete Updates überspringen
     final previous = p.position ?? _lastDistancePosition;
-    if (u.id != 0 && (u.id <= _lastProcessedId ||
-        (previous != null && (u.id <= previous.id || u.time < previous.time)))) return;
+    if (u.id != 0 &&
+        (u.id <= _lastProcessedId ||
+            (previous != null &&
+                (u.id <= previous.id || u.time < previous.time)))) {
+      diagnostics?.record(
+        'duplicateOrOutOfOrder',
+        u,
+        detail:
+            'lastProcessedId=$_lastProcessedId, previousId=${previous?.id}, previousEvent=${previous?.time}',
+      );
+      return;
+    }
     if (u.id > _lastProcessedId) _lastProcessedId = u.id;
 
-    final previousGps = _lastDistancePosition ?? (previous?.isGpsUpdate == true ? previous : null);
+    final previousGps =
+        _lastDistancePosition ??
+        (previous?.isGpsUpdate == true ? previous : null);
     final distanceReference = u.isGpsUpdate ? previousGps : previous;
-    final horizontal = distanceReference == null ? 0.0 : _distanceBetween(
-      u,
-      distanceReference,
-      rawGps: u.isGpsUpdate,
-    );
-    if (!horizontal.isFinite) return;
-    if (!_distanceAccuracy(u, rawGps: u.isGpsUpdate).isFinite) return;
+    final horizontal = distanceReference == null
+        ? 0.0
+        : _distanceBetween(u, distanceReference, rawGps: u.isGpsUpdate);
+    if (!horizontal.isFinite) {
+      diagnostics?.record('invalidHorizontalDistance', u);
+      return;
+    }
+    final accuracyDistance = _distanceAccuracy(u, rawGps: u.isGpsUpdate);
+    if (!accuracyDistance.isFinite) {
+      diagnostics?.record(
+        'invalidAccuracy',
+        u,
+        detail: 'horizontalAccuracy=$accuracyDistance',
+      );
+      return;
+    }
     final sanitizedSpeed = _sanitizeSpeedMps(u);
-    final candidateSpeedMps =
-        _safeReportedSpeedMps(u, sanitizedSpeed ?? 0.0);
+    final candidateSpeedMps = _safeReportedSpeedMps(u, sanitizedSpeed ?? 0.0);
     final stationarySpeedNoise =
         !c.isMoving &&
         horizontal <= minMovementThreshold &&
         candidateSpeedMps < 1.0;
     final speedMps = stationarySpeedNoise ? 0.0 : sanitizedSpeed ?? 0.0;
-    final reportedSpeedMps =
-        stationarySpeedNoise ? 0.0 : candidateSpeedMps;
-    if (u.isGpsUpdate && previousGps != null && horizontal > _plausibleDistance(
-      u,
-      previousGps,
-      c.profile,
-      reportedSpeedMps: reportedSpeedMps,
-    )) return;
+    final reportedSpeedMps = stationarySpeedNoise ? 0.0 : candidateSpeedMps;
+    final maximumPlausibleDistance = previousGps == null
+        ? double.infinity
+        : _plausibleDistance(
+            u,
+            previousGps,
+            c.profile,
+            reportedSpeedMps: reportedSpeedMps,
+          );
+    if (u.isGpsUpdate &&
+        previousGps != null &&
+        horizontal > maximumPlausibleDistance) {
+      diagnostics?.record(
+        'implausibleGpsDistance',
+        u,
+        detail:
+            'previousId=${previousGps.id}, measuredDistance=${horizontal.toStringAsFixed(1)}m, '
+            'allowed=${maximumPlausibleDistance.toStringAsFixed(1)}m, '
+            'eventDeltaMs=${u.time - previousGps.time}, '
+            'measurementDeltaMs=${(_measurementTimeNanos(u) - _measurementTimeNanos(previousGps)) / 1e6}',
+      );
+      return;
+    }
 
     if (c.isRecording && !comparisonOnly) {
       _updateDurations(
@@ -516,9 +787,11 @@ class TrackingEngine {
     p.speed = speedMps;
 
     if (!u.isGpsUpdate) {
+      diagnostics?.record('acceptedNonGps', u);
       if (!comparisonOnly) _recordDeadReckoningPoint(p, u, c);
       return;
     }
+    diagnostics?.record('acceptedGpsFix', u);
 
     _lastGpsUpdateTimeMs = u.time;
     _lastDistancePosition = u;
@@ -533,26 +806,53 @@ class TrackingEngine {
     if (!comparisonOnly && sanitizedSpeed != null) _trackSpeed(p, speedMps);
 
     // "In Bewegung" nach der Doppler-Geschwindigkeit des GPS, unabhängig vom Filterzustand
-    final moving =
-        reportedSpeedMps > c.profile.movingSpeedMps;
+    final moving = reportedSpeedMps > c.profile.movingSpeedMps;
 
     // Höhe: Extremwerte immer, Auf-/Abstieg nur während der Aufzeichnung
     final previousEpoch = _altitudeEpoch;
     _altitudeEpoch = u.altitudeEpoch;
-    final altitudeBreak = (previousEpoch != null && previousEpoch != u.altitudeEpoch) ||
-        (previousGps != null && u.time - previousGps.time > _maxContinuousElevationGapMs);
-    final startsNewSegment = c.isRecording &&
-        (_startsNewElevationSegment || (last != null && u.isMock != last.isMock));
+    final altitudeEpochChanged =
+        previousEpoch != null && previousEpoch != u.altitudeEpoch;
+    final measurementGapNanos = previousGps == null
+        ? 0
+        : _measurementTimeNanos(u) - _measurementTimeNanos(previousGps);
+    final measurementGap =
+        measurementGapNanos > _maxContinuousElevationGapMs * 1000000;
+    final altitudeBreak = altitudeEpochChanged || measurementGap;
+    final startsNewSegment =
+        c.isRecording &&
+        (_startsNewElevationSegment ||
+            (last != null && u.isMock != last.isMock));
+    if (altitudeBreak) _altRef = null;
     if (startsNewSegment) _resetElevationFilter();
-    final alt = _altitudeFor(u, c.profile, altitudeBreak: altitudeBreak);
+    final alt = _altitudeFor(
+      u,
+      c.profile,
+      resetForDiscontinuity: altitudeBreak,
+    );
+    if (_elevationFilter?.lastInputAccepted == false) {
+      diagnostics?.record(
+        'rejectedAltitude',
+        u,
+        detail:
+            'altitude=${_rawGpsAltitude(u)}, source=${_altFromDem == true ? 'dem' : 'gps'}',
+      );
+    }
     if (!comparisonOnly && alt != null) _trackExtremes(p, alt);
 
     if (!c.isRecording) return;
 
     _startsNewElevationSegment = false;
-    if ((comparisonOnly || (compareGpsElevation && !u.isMock)) && c.profile.gpsShadowWindow != null) {
-      _compareGpsElevation(u, c.profile, moving: moving, startsNewSegment: startsNewSegment,
-        altitudeEpochChanged: previousEpoch != null && previousEpoch != u.altitudeEpoch);
+    if ((comparisonOnly || (compareGpsElevation && !u.isMock)) &&
+        c.profile.gpsShadowWindow != null) {
+      _compareGpsElevation(
+        u,
+        c.profile,
+        moving: moving,
+        startsNewSegment: startsNewSegment,
+        altitudeEpochChanged:
+            previousEpoch != null && previousEpoch != u.altitudeEpoch,
+      );
     }
     if (comparisonOnly) return;
     if (alt != null) {
@@ -576,22 +876,31 @@ class TrackingEngine {
 
     p.newTrack.add(LatLng(u.lat, u.lon));
     p.newPoints.add(
-      toRoutePoint(u.copyWith(speedMps: speedMps),
-        altitude: altitudeBreak ? double.nan : _selectedAltitude ?? double.nan,
+      toRoutePoint(
+        u.copyWith(speedMps: speedMps),
+        altitude: _selectedAltitude ?? double.nan,
         elevationSource: _altFromDem == true ? 'dem' : 'gps',
-        startsNewTrackSegment: startsNewSegment),
+        startsNewTrackSegment: startsNewSegment,
+      ),
     );
+    diagnostics?.record('recordedTrackPoint', u);
   }
 
-  void _compareGpsElevation(FusionUpdate fix, ActivityProfile profile, {
+  void _compareGpsElevation(
+    FusionUpdate fix,
+    ActivityProfile profile, {
     required bool moving,
     required bool startsNewSegment,
     required bool altitudeEpochChanged,
   }) {
     var comparison = _gpsElevationComparison;
-    if (comparison == null || comparison.profile != profile || comparison.isMock != fix.isMock) {
+    if (comparison == null ||
+        comparison.profile != profile ||
+        comparison.isMock != fix.isMock) {
       comparison = _gpsElevationComparison = GpsElevationComparison(
-        profile, isMock: fix.isMock, maxGapMs: _maxContinuousElevationGapMs,
+        profile,
+        isMock: fix.isMock,
+        maxGapMs: _maxContinuousElevationGapMs,
       );
     }
     if (_altFromDem == true || _selectedAltitude == null) {
@@ -604,13 +913,26 @@ class TrackingEngine {
     // Der Distanzcursor ist davon unabhängig: Er sieht alle horizontal akzeptierten
     // Rohfixes, aber keine IMU-Strecke und keine nachträgliche GPS/IMU-Korrektur.
     comparison.add(
-      fix: fix, moving: moving,
-      acceptedAltitude: _elevationFilter?.lastInputAccepted == true ? _selectedAltitude : null,
+      fix: fix,
+      moving: moving,
+      acceptedAltitude: _elevationFilter?.lastInputAccepted == true
+          ? _selectedAltitude
+          : null,
       reliableDistance: (anchor) {
         final distance = _distanceBetween(fix, anchor, rawGps: true);
         final minimum = math.max(
-          _minimumDistance(fix, profile, fix.originalGpsSpeedMps!, rawGps: true),
-          _minimumDistance(anchor, profile, anchor.originalGpsSpeedMps!, rawGps: true),
+          _minimumDistance(
+            fix,
+            profile,
+            fix.originalGpsSpeedMps!,
+            rawGps: true,
+          ),
+          _minimumDistance(
+            anchor,
+            profile,
+            anchor.originalGpsSpeedMps!,
+            rawGps: true,
+          ),
         );
         return distance.isFinite && distance >= minimum ? distance : null;
       },
@@ -643,7 +965,14 @@ class TrackingEngine {
     if (anchor != null) {
       final d = _distanceBetween(position, anchor, rawGps: false);
       final speed = _safeReportedSpeedMps(position, position.speedMps);
-      if (d.isFinite && d >= _minimumDistance(position, context.profile, speed, rawGps: false)) {
+      if (d.isFinite &&
+          d >=
+              _minimumDistance(
+                position,
+                context.profile,
+                speed,
+                rawGps: false,
+              )) {
         progress.distance += d;
         _predictedDistance += d;
         _predictionAnchor = position;
@@ -717,7 +1046,12 @@ class TrackingEngine {
       _distanceAnchor = u;
     } else {
       final d = _distanceBetween(u, anchor, rawGps: true);
-      final minMove = _minimumDistance(u, profile, reportedSpeedMps, rawGps: true);
+      final minMove = _minimumDistance(
+        u,
+        profile,
+        reportedSpeedMps,
+        rawGps: true,
+      );
       if (d.isFinite && d >= minMove) {
         p.distance += math.max(0.0, d - _predictedDistance);
         _distanceAnchor = u;
@@ -730,13 +1064,16 @@ class TrackingEngine {
     _lastDeadReckoningPointTimeMs = null;
   }
 
-  static double _distanceBetween(FusionUpdate a, FusionUpdate b, {required bool rawGps}) =>
-      Calculator.horizontalDistance(
-        rawGps ? a.originalGpsLatitude ?? a.lat : a.lat,
-        rawGps ? a.originalGpsLongitude ?? a.lon : a.lon,
-        rawGps ? b.originalGpsLatitude ?? b.lat : b.lat,
-        rawGps ? b.originalGpsLongitude ?? b.lon : b.lon,
-      );
+  static double _distanceBetween(
+    FusionUpdate a,
+    FusionUpdate b, {
+    required bool rawGps,
+  }) => Calculator.horizontalDistance(
+    rawGps ? a.originalGpsLatitude ?? a.lat : a.lat,
+    rawGps ? a.originalGpsLongitude ?? a.lon : a.lon,
+    rawGps ? b.originalGpsLatitude ?? b.lat : b.lat,
+    rawGps ? b.originalGpsLongitude ?? b.lon : b.lon,
+  );
 
   static double _distanceAccuracy(FusionUpdate update, {required bool rawGps}) {
     final accuracy = rawGps
@@ -745,11 +1082,17 @@ class TrackingEngine {
     return accuracy.isFinite && accuracy >= 0 ? accuracy : double.infinity;
   }
 
-  static double _minimumDistance(FusionUpdate u, ActivityProfile profile, double speed,
-      {required bool rawGps}) => math.max(
-        speed > profile.movingSpeedMps ? minMovementThreshold : profile.minMoveMeters,
-        _distanceAccuracy(u, rawGps: rawGps) * 0.6,
-      );
+  static double _minimumDistance(
+    FusionUpdate u,
+    ActivityProfile profile,
+    double speed, {
+    required bool rawGps,
+  }) => math.max(
+    speed > profile.movingSpeedMps
+        ? minMovementThreshold
+        : profile.minMoveMeters,
+    _distanceAccuracy(u, rawGps: rawGps) * 0.6,
+  );
 
   void _updateDurations(
     TrackingProgress p,
@@ -829,7 +1172,11 @@ class TrackingEngine {
   /// Höhe für die Statistik: bevorzugt aus dem Höhenmodell an der Roh-GPS-Position, sonst die
   /// rohe GPS-Höhe. Bei einem Quellenwechsel werden Fenster und Referenz zurückgesetzt, weil
   /// die Höhenbezüge um bis zu ~50 m abweichen können.
-  double? _altitudeFor(FusionUpdate u, ActivityProfile profile, {required bool altitudeBreak}) {
+  double? _altitudeFor(
+    FusionUpdate u,
+    ActivityProfile profile, {
+    bool resetForDiscontinuity = false,
+  }) {
     double? dem;
     try {
       dem = elevationAt(
@@ -852,7 +1199,7 @@ class TrackingEngine {
       _altProfile = profile;
       _resetElevationFilter();
     }
-    if (altitudeBreak && !fromDem) _resetElevationFilter();
+    if (resetForDiscontinuity && !fromDem) _resetElevationFilter();
 
     final rawAltitude = fromDem ? dem : _rawGpsAltitude(u);
     _selectedAltitude = rawAltitude;
@@ -862,16 +1209,27 @@ class TrackingEngine {
     }
     final filter = _elevationFilter ??= _ElevationFilter(
       profile: profile,
-      windowSize: fromDem
-          ? profile.demMedianWindow
-          : profile.altMedianWindow,
+      windowSize: fromDem ? profile.demMedianWindow : profile.altMedianWindow,
     );
     return filter.add(
       rawAltitude,
       latitude: u.originalGpsLatitude ?? u.lat,
       longitude: u.originalGpsLongitude ?? u.lon,
-      timeMs: u.time,
+      timeNanos: _measurementTimeNanos(u),
     );
+  }
+
+  int _measurementTimeNanos(FusionUpdate update) {
+    final elapsedRealtimeNanos = update.gpsMeasurementElapsedNanos;
+    if (elapsedRealtimeNanos != null && elapsedRealtimeNanos > 0) {
+      return elapsedRealtimeNanos;
+    }
+    final elapsedRealtimeMs = update.gpsMeasurementElapsedMs;
+    if (elapsedRealtimeMs != null && elapsedRealtimeMs > 0) {
+      return elapsedRealtimeMs * 1000000;
+    }
+    final measurementTimeMs = update.gpsMeasurementTimeMs;
+    return (measurementTimeMs ?? update.time) * 1000000;
   }
 
   double? _rawGpsAltitude(FusionUpdate u) {
@@ -890,29 +1248,37 @@ class TrackingEngine {
 
   RoutePoint recordingStartPoint(FusionUpdate u, ActivityProfile profile) {
     if (!u.isGpsUpdate) return toRoutePoint(u, altitude: double.nan);
-    _altitudeFor(u, profile, altitudeBreak: false);
-    return toRoutePoint(u, altitude: _selectedAltitude ?? double.nan,
-      elevationSource: _altFromDem == true ? 'dem' : 'gps');
+    _altitudeFor(u, profile);
+    return toRoutePoint(
+      u,
+      altitude: _selectedAltitude ?? double.nan,
+      elevationSource: _altFromDem == true ? 'dem' : 'gps',
+    );
   }
 
-  static RoutePoint toRoutePoint(FusionUpdate u, {double? altitude, String? elevationSource,
-      bool startsNewTrackSegment = false}) =>
-      RoutePoint(
-        u.lat,
-        u.lon,
-        altitude ?? u.alt,
-        u.yawRadians,
-        u.speedMps,
-        elevationSource != null ? u.originalGpsAccuracyMeters ?? u.horizontalAccuracyMeters : u.horizontalAccuracyMeters,
-        DateTime.fromMillisecondsSinceEpoch(u.time),
-        u.originalGpsLatitude ?? 0,
-        u.originalGpsLongitude ?? 0,
-        u.originalGpsAltitudeMeters ?? double.nan,
-        u.originalGpsBearingRadians ?? 0,
-        u.originalGpsSpeedMps ?? 0,
-        startsNewTrackSegment: startsNewTrackSegment,
-        elevationSource: elevationSource,
-      )..iId = u.id;
+  static RoutePoint toRoutePoint(
+    FusionUpdate u, {
+    double? altitude,
+    String? elevationSource,
+    bool startsNewTrackSegment = false,
+  }) => RoutePoint(
+    u.lat,
+    u.lon,
+    altitude ?? u.alt,
+    u.yawRadians,
+    u.speedMps,
+    elevationSource != null
+        ? u.originalGpsAccuracyMeters ?? u.horizontalAccuracyMeters
+        : u.horizontalAccuracyMeters,
+    DateTime.fromMillisecondsSinceEpoch(u.gpsMeasurementTimeMs ?? u.time),
+    u.originalGpsLatitude ?? 0,
+    u.originalGpsLongitude ?? 0,
+    u.originalGpsAltitudeMeters ?? double.nan,
+    u.originalGpsBearingRadians ?? 0,
+    u.originalGpsSpeedMps ?? 0,
+    startsNewTrackSegment: startsNewTrackSegment,
+    elevationSource: elevationSource,
+  )..iId = u.id;
 
   static double radiansToDegrees(double radians) {
     final degrees = (radians * 180.0 / math.pi) % 360.0;
@@ -946,7 +1312,11 @@ class TrackingEngine {
         }
       }
 
-      if (previous != null) {
+      if (previous != null &&
+          previous.hasValidCoordinates &&
+          point.hasValidCoordinates &&
+          !point.startsNewTrackSegment &&
+          point.time.difference(previous.time) <= const Duration(seconds: 10)) {
         distance += Geolocator.distanceBetween(
           previous.latitude,
           previous.longitude,
@@ -970,7 +1340,8 @@ class TrackingEngine {
         minSpeed: minSpeed ?? 0,
         maxSpeed: maxSpeed ?? 0,
         trackingPoints: [
-          for (final p in points) LatLng(p.latitude, p.longitude),
+          for (final p in points)
+            if (p.hasValidCoordinates) LatLng(p.latitude, p.longitude),
         ],
       ),
       speedTotal,

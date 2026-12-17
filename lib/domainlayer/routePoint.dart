@@ -20,11 +20,20 @@ class RoutePoint {
   final double origYawRad;
   final double origSpeed;
   final bool startsNewTrackSegment;
+  final String? elevationSource;
 
   @Transient()
   int iId = 0;
 
   ToMany<Waypoint> wayPoints = ToMany<Waypoint>();
+
+  bool get hasValidCoordinates =>
+      latitude.isFinite &&
+      longitude.isFinite &&
+      latitude >= -90 &&
+      latitude <= 90 &&
+      longitude >= -180 &&
+      longitude <= 180;
 
   RoutePoint(
     this.latitude,
@@ -40,6 +49,7 @@ class RoutePoint {
     this.origYawRad,
     this.origSpeed, {
     this.startsNewTrackSegment = false,
+    this.elevationSource,
   });
 
   //  RoutePoint.withoutAlt(this.latitude, this.longitude, {this.altitude = 0}, this.time = DateTime.now());

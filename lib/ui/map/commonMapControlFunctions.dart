@@ -156,8 +156,9 @@ class CommonMapConrolFunctions {
 
     final isAuthenticated = context.read<AuthBloc>().state.isAuthenticated;
     var routeName = '';
-    var saveOnline = isAuthenticated;
-    final saveRequest = await showDialog<(String, bool)>(
+    var saveOnline = isAuthenticated ? true : false;
+    var saveOffline = true;
+    final saveRequest = await showDialog<(String, bool, bool)>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
@@ -169,18 +170,42 @@ class CommonMapConrolFunctions {
                 autofocus: true,
                 textInputAction: TextInputAction.done,
                 decoration: const InputDecoration(labelText: 'Name'),
-                onChanged: (value) => routeName = value,
-                onSubmitted: (value) =>
-                    Navigator.pop(dialogContext, (value, saveOnline)),
+                onChanged: (value) => setDialogState(() {
+                  routeName = value;
+                }),
+                onSubmitted: (value) {
+                  if (value.trim().isNotEmpty && (saveOnline || saveOffline)) {
+                    Navigator.pop(dialogContext, (
+                      value,
+                      saveOnline,
+                      saveOffline,
+                    ));
+                  }
+                },
               ),
-              if (isAuthenticated)
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Online speichern'),
-                  value: saveOnline,
-                  onChanged: (value) =>
-                      setDialogState(() => saveOnline = value ?? false),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Offline'),
+                value: saveOffline,
+                onChanged: (value) => setDialogState(() {
+                  saveOffline = value ?? false;
+                }),
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  isAuthenticated
+                      ? 'Online'
+                      : 'Online (Anmeldung erforderlich)',
                 ),
+                value: saveOnline,
+                enabled: isAuthenticated,
+                onChanged: isAuthenticated
+                    ? (value) => setDialogState(() {
+                        saveOnline = value ?? false;
+                      })
+                    : null,
+              ),
             ],
           ),
           actions: [
@@ -189,8 +214,14 @@ class CommonMapConrolFunctions {
               child: const Text('Abbrechen'),
             ),
             FilledButton(
-              onPressed: () =>
-                  Navigator.pop(dialogContext, (routeName, saveOnline)),
+              onPressed:
+                  routeName.trim().isNotEmpty && (saveOnline || saveOffline)
+                  ? () => Navigator.pop(dialogContext, (
+                      routeName,
+                      saveOnline,
+                      saveOffline,
+                    ))
+                  : null,
               child: const Text('Speichern'),
             ),
           ],
@@ -200,11 +231,13 @@ class CommonMapConrolFunctions {
 
     if (context.mounted &&
         saveRequest != null &&
-        saveRequest.$1.trim().isNotEmpty) {
+        saveRequest.$1.trim().isNotEmpty &&
+        (saveRequest.$2 || saveRequest.$3)) {
       await saveRecordedTrack(
         context,
         saveRequest.$1.trim(),
         saveOnline: saveRequest.$2,
+        saveOffline: saveRequest.$3,
       );
     }
   }
@@ -213,6 +246,7 @@ class CommonMapConrolFunctions {
     BuildContext context,
     String name, {
     required bool saveOnline,
+    required bool saveOffline,
   }) async {
     final routeBloc = context.read<RouteBloc>();
     final previousUpdateCount = routeBloc.state.updateCnt;
@@ -238,7 +272,7 @@ class CommonMapConrolFunctions {
     );
 
     context.read<MapBloc>().add(
-      SaveRecordedTrack(name, saveOnline: saveOnline),
+      SaveRecordedTrack(name, saveOnline: saveOnline, saveOffline: saveOffline),
     );
     late final RouteState result;
     try {

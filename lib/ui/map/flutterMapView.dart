@@ -32,6 +32,10 @@ import 'flutterMapViewCubit.dart';
 
 enum MapGate { noGps, waiting, ready }
 
+const _statusControlInitialExtent = 0.18;
+const _statusControlMinExtent = 0.05;
+const _statusControlMaxExtent = 0.38;
+
 MapGate mapGateFor(MapNavigationState state) {
   if (state.isRouteLoaded && state.currentPosition != null) {
     return MapGate.ready;
@@ -43,10 +47,10 @@ MapGate mapGateFor(MapNavigationState state) {
   return MapGate.ready;
 }
 
-List<RoutePoint> elevationProfilePointsFor(MapNavigationState state) =>
-    state.isRecording
-    ? state.recordedRoutePoints
-    : state.remainingLoadedRoutePoints;
+List<RoutePoint> elevationProfilePointsFor(MapNavigationState state) {
+  if (state.showRecordedElevation) return state.recordedRoutePoints;
+  return state.loadedRoutePoints;
+}
 
 class FlutterMapView extends StatelessWidget with WidgetsBindingObserver {
   const FlutterMapView({super.key});
@@ -79,8 +83,22 @@ class FlutterMapView extends StatelessWidget with WidgetsBindingObserver {
   }
 }
 
-class _FlutterMapViewBody extends StatelessWidget {
+class _FlutterMapViewBody extends StatefulWidget {
   const _FlutterMapViewBody();
+
+  @override
+  State<_FlutterMapViewBody> createState() => _FlutterMapViewBodyState();
+}
+
+class _FlutterMapViewBodyState extends State<_FlutterMapViewBody> {
+  late final DraggableScrollableController _statusControlController =
+      DraggableScrollableController();
+
+  @override
+  void dispose() {
+    _statusControlController.dispose();
+    super.dispose();
+  }
 
   static String _tileUrlFor(MainState mainState) {
     final config = mainState.config;
@@ -128,6 +146,8 @@ class _FlutterMapViewBody extends StatelessWidget {
           previous.gpsAvailable != current.gpsAvailable ||
           previous.gpsConsuming != current.gpsConsuming ||
           previous.status != current.status ||
+          previous.isRecording != current.isRecording ||
+          previous.showRecordedElevation != current.showRecordedElevation ||
           previous.routeResult?.id != current.routeResult?.id ||
           !identical(previous.routeResult, current.routeResult) ||
           !identical(
@@ -171,70 +191,78 @@ class _FlutterMapViewBody extends StatelessWidget {
 
   Widget _buildMapScreen(BuildContext context) {
     final mapState = context.read<MapBloc>().state;
-    final routePoints = mapState.routeResult?.routePoints;
-    final routeStart =
-        mapState.isRouteLoaded &&
-            !mapState.isRecording &&
-            routePoints != null &&
-            routePoints.isNotEmpty
-        ? routePoints.first
+    final routeStart = mapState.isRouteLoaded && !mapState.showRecordedElevation
+        ? mapState.loadedRoutePoints
+              .where((point) => point.hasValidCoordinates)
+              .firstOrNull
         : null;
     final start = routeStart == null
         ? LatLng(mapState.currentPosition!.lat, mapState.currentPosition!.lon)
         : LatLng(routeStart.latitude, routeStart.longitude);
     final viewCubit = context.read<FlutterMapViewCubit>();
     return Scaffold(
-      body: Stack(
-        children: [
-          BlocSelector<MainBloc, MainState, String>(
-            selector: _tileUrlFor,
-            builder: (context, tileUrlTemplate) => FlutterMap(
-              key: viewCubit.mapKey,
-              mapController: viewCubit.controller,
-              options: MapOptions(
-                initialCenter: start,
-                initialZoom: routeStart == null
-                    ? 16
-                    : FlutterMapViewCubit.routeReviewZoom,
-                onMapReady: viewCubit.onMapReady,
-                onMapEvent: (event) {
-                  if (event is MapEventMove &&
-                      (event.source == MapEventSource.onDrag ||
-                          event.source == MapEventSource.onMultiFinger)) {
-                    context.read<FlutterMapViewCubit>().setFollowing(false);
-                  }
-                },
-              ),
-              children: OverlayFactory.createMapOverlays(
-                tileUrlTemplate: tileUrlTemplate,
-                tileLayer: context.read<MapBloc>().tileProvider.createLayer(
-                  urlTemplate: tileUrlTemplate,
+      body: LayoutBuilder(
+        builder: (context, constraints) => Stack(
+          children: [
+            BlocSelector<MainBloc, MainState, String>(
+              selector: _tileUrlFor,
+              builder: (context, tileUrlTemplate) => FlutterMap(
+                key: viewCubit.mapKey,
+                mapController: viewCubit.controller,
+                options: MapOptions(
+                  initialCenter: start,
+                  initialZoom: routeStart == null
+                      ? 16
+                      : FlutterMapViewCubit.routeReviewZoom,
+                  onMapReady: viewCubit.onMapReady,
+                  onMapEvent: (event) {
+                    if (event is MapEventMove &&
+                        (event.source == MapEventSource.onDrag ||
+                            event.source == MapEventSource.onMultiFinger)) {
+                      context.read<FlutterMapViewCubit>().setFollowing(false);
+                    }
+                  },
                 ),
-                onRoutePointPointerMove: viewCubit.handleRoutePointPointerMove,
+                children: OverlayFactory.createMapOverlays(
+                  tileUrlTemplate: tileUrlTemplate,
+                  tileLayer: context.read<MapBloc>().tileProvider.createLayer(
+                    urlTemplate: tileUrlTemplate,
+                  ),
+                  onRoutePointPointerMove:
+                      viewCubit.handleRoutePointPointerMove,
+                ),
               ),
             ),
-          ),
-          const GpsInfoSheet(),
-          const Positioned(top: 12, left: 12, right: 12, child: _TopBar()),
-          const Positioned(
-            left: 16,
-            right: 16,
-            bottom: 16,
-            child: WaypointInfoOverlay(),
-          ),
-          Positioned(
-            right: 12,
-            bottom: 120,
-            child: _MapControls(
-              onCenter: viewCubit.centerOnMe,
-              onZoomIn: viewCubit.zoomIn,
-              onZoomOut: viewCubit.zoomOut,
-              onToggleRouteWaypoints: viewCubit.toggleRouteWaypoints,
-              onAddWaypoint: () => _addWaypoint(context),
+            GpsInfoSheet(controller: _statusControlController),
+            const Positioned(top: 12, left: 12, right: 12, child: _TopBar()),
+            const Positioned(
+              left: 16,
+              right: 16,
+              bottom: 16,
+              child: WaypointInfoOverlay(),
             ),
-          ),
-          const Positioned(left: 12, top: 64, child: _TileSourceIndicator()),
-        ],
+            AnimatedBuilder(
+              animation: _statusControlController,
+              builder: (context, _) {
+                final extent = _statusControlController.isAttached
+                    ? _statusControlController.size
+                    : _statusControlInitialExtent;
+                return Positioned(
+                  right: 12,
+                  bottom: constraints.maxHeight * extent + 20,
+                  child: _MapControls(
+                    onCenter: viewCubit.centerOnMe,
+                    onZoomIn: viewCubit.zoomIn,
+                    onZoomOut: viewCubit.zoomOut,
+                    onToggleRouteWaypoints: viewCubit.toggleRouteWaypoints,
+                    onAddWaypoint: () => _addWaypoint(context),
+                  ),
+                );
+              },
+            ),
+            const Positioned(left: 12, top: 64, child: _TileSourceIndicator()),
+          ],
+        ),
       ),
     );
   }
@@ -561,44 +589,56 @@ String _formatDistance(double meters) {
 /// Punkteliste berechnet; die Auswahl eines Punktes ist danach ein Array-Zugriff
 /// statt einer Schleife über den halben Track.
 class _RouteProgressTable {
-  _RouteProgressTable(List<RoutePoint> points, ActivityProfile profile)
-    : distance = List<double>.filled(points.length, 0.0),
-      elevation = RouteElevationProgress(points, profile: profile) {
+  _RouteProgressTable(
+    List<RoutePoint> points,
+    ActivityProfile profile, {
+    ActivityProfile? displayProfile,
+  }) : distance = List<double>.filled(points.length, 0.0),
+       elevation = RouteElevationProgress(points, profile: profile),
+       profileHeights = elevationHeightsFor(points, profile: displayProfile) {
     for (var i = 1; i < points.length; i++) {
       final previous = points[i - 1];
       final point = points[i];
-      distance[i] =
-          distance[i - 1] +
-          Geolocator.distanceBetween(
-            previous.latitude,
-            previous.longitude,
-            point.latitude,
-            point.longitude,
-          );
+      distance[i] = distance[i - 1];
+      if (previous.hasValidCoordinates &&
+          point.hasValidCoordinates &&
+          !point.startsNewTrackSegment) {
+        distance[i] += Geolocator.distanceBetween(
+          previous.latitude,
+          previous.longitude,
+          point.latitude,
+          point.longitude,
+        );
+      }
     }
   }
 
   final List<double> distance;
   final RouteElevationProgress elevation;
+  final List<double> profileHeights;
 
   List<double> get ascent => elevation.ascent;
   List<double> get descent => elevation.descent;
 }
 
 class GpsInfoSheet extends StatelessWidget {
-  const GpsInfoSheet({super.key});
+  const GpsInfoSheet({this.controller, super.key});
+
+  final DraggableScrollableController? controller;
+
   @override
   Widget build(BuildContext context) {
     return DraggableScrollableSheet(
-      initialChildSize: 0.18,
-      minChildSize: 0.06,
-      maxChildSize: 0.38,
+      controller: controller,
+      initialChildSize: _statusControlInitialExtent,
+      minChildSize: _statusControlMinExtent,
+      maxChildSize: _statusControlMaxExtent,
       snap: true,
-      snapSizes: const [0.06, 0.18, 0.38],
-      // Dieser Builder läuft bei jedem Ziehen des Sheets. Deshalb enthält er
-      // keine Bloc-Builder und keine Berechnungen: Die Inhalte sind eigene
-      // Widgets, die nur auf ihre Daten hören (das Höhenprofil ist `const`
-      // und wird beim Ziehen gar nicht neu gebaut).
+      snapSizes: [
+        _statusControlMinExtent,
+        _statusControlInitialExtent,
+        _statusControlMaxExtent,
+      ],
       builder: (context, scrollController) {
         return Material(
           elevation: 10,
@@ -610,7 +650,7 @@ class GpsInfoSheet extends StatelessWidget {
             slivers: [
               SliverToBoxAdapter(
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 20, 16, 12),
+                  padding: const EdgeInsets.fromLTRB(16, 15, 16, 5),
                   child: const _GpsMetrics(),
                 ),
               ),
@@ -634,9 +674,34 @@ class _ElevationSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return BlocSelector<MapBloc, MapNavigationState, List<RoutePoint>>(
-      selector: elevationProfilePointsFor,
-      builder: (context, points) => ElevationProfileControl(points: points),
+    return BlocSelector<
+      MapBloc,
+      MapNavigationState,
+      (List<RoutePoint>, ActivityProfile?, bool)
+    >(
+      selector: (state) => (
+        elevationProfilePointsFor(state),
+        elevationProfileForState(state),
+        state.isRouteLoaded && !state.showRecordedElevation,
+      ),
+      builder: (context, data) {
+        if (!data.$3) {
+          return ElevationProfileControl(points: data.$1, profile: data.$2);
+        }
+        return BlocSelector<FlutterMapViewCubit, FlutterMapViewState, int>(
+          selector: (viewState) => viewState.selectedRoutePointIndex,
+          builder: (context, selectedIndex) {
+            return ElevationProfileControl(
+              points: data.$1,
+              profile: data.$2,
+              selectedRoutePointIndex: selectedIndex,
+              onSelectedRoutePointIndexChanged: context
+                  .read<FlutterMapViewCubit>()
+                  .selectRoutePointIndex,
+            );
+          },
+        );
+      },
     );
   }
 }
@@ -651,16 +716,25 @@ class _GpsMetrics extends StatefulWidget {
 class _GpsMetricsState extends State<_GpsMetrics> {
   List<RoutePoint>? _tablePoints;
   ActivityProfile? _tableProfile;
+  ActivityProfile? _tableDisplayProfile;
   _RouteProgressTable? _table;
 
   _RouteProgressTable _tableFor(
     List<RoutePoint> points,
-    ActivityProfile profile,
-  ) {
-    if (!identical(points, _tablePoints) || profile != _tableProfile) {
+    ActivityProfile profile, {
+    ActivityProfile? displayProfile,
+  }) {
+    if (!identical(points, _tablePoints) ||
+        profile != _tableProfile ||
+        displayProfile != _tableDisplayProfile) {
       _tablePoints = points;
       _tableProfile = profile;
-      _table = _RouteProgressTable(points, profile);
+      _tableDisplayProfile = displayProfile;
+      _table = _RouteProgressTable(
+        points,
+        profile,
+        displayProfile: displayProfile,
+      );
     }
     return _table!;
   }
@@ -668,7 +742,10 @@ class _GpsMetricsState extends State<_GpsMetrics> {
   Widget _row(
     double distance,
     double ascent,
-    double descent, {
+    double descent,
+    double maxSpeed,
+    double minHeight,
+    double maxHeight, {
     required double? speedMps,
     required double? altitude,
     required bool showRouteStats,
@@ -684,12 +761,14 @@ class _GpsMetricsState extends State<_GpsMetrics> {
               value: speedMps == null
                   ? '--'
                   : '${SpeedCalculator.toKmh(speedMps).toStringAsFixed(1)} km/h',
-              highlighted: true,
+              highlighted: 1,
             ),
             GpsMetric(
               label: 'Höhe',
-              value: altitude == null ? '--' : '${altitude.toStringAsFixed(0)} m',
-              highlighted: true,
+              value: altitude == null
+                  ? '--'
+                  : '${altitude.toStringAsFixed(0)} m',
+              highlighted: 1,
             ),
           ],
         ),
@@ -709,6 +788,28 @@ class _GpsMetricsState extends State<_GpsMetrics> {
               ),
             ],
           ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceAround,
+            children: [
+              GpsMetric(
+                label: 'max Geschw',
+                value:
+                    '${SpeedCalculator.toKmh(maxSpeed).toStringAsFixed(1)} km/h',
+                highlighted: 2,
+              ),
+              GpsMetric(
+                label: 'min Höhe',
+                value: '${minHeight.toStringAsFixed(0)} m',
+                highlighted: 2,
+              ),
+              GpsMetric(
+                label: 'max Höhe',
+                value: '${maxHeight.toStringAsFixed(0)} m',
+                highlighted: 2,
+              ),
+            ],
+          ),
         ],
       ],
     );
@@ -719,13 +820,17 @@ class _GpsMetricsState extends State<_GpsMetrics> {
     return BlocBuilder<MapBloc, MapNavigationState>(
       // Nur neu bauen, wenn sich etwas ändert, das hier angezeigt wird.
       buildWhen: (p, c) =>
+          !identical(p.recordedRoutePoints, c.recordedRoutePoints) ||
           !identical(
             p.remainingLoadedRoutePoints,
             c.remainingLoadedRoutePoints,
           ) ||
           p.isRouteLoaded != c.isRouteLoaded ||
+          !identical(p.routeResult, c.routeResult) ||
           p.isRecording != c.isRecording ||
-          p.activityModel != c.activityModel ||
+          p.recordingActivityModel != c.recordingActivityModel ||
+          p.loadedRouteActivityModel != c.loadedRouteActivityModel ||
+          p.showRecordedElevation != c.showRecordedElevation ||
           p.currentPosition?.speedMps != c.currentPosition?.speedMps ||
           p.currentPosition?.alt != c.currentPosition?.alt ||
           p.routeStats.totalDistance != c.routeStats.totalDistance ||
@@ -733,24 +838,39 @@ class _GpsMetricsState extends State<_GpsMetrics> {
           p.routeStats.totalDescent != c.routeStats.totalDescent,
       builder: (context, state) {
         final position = state.currentPosition;
-        final routePoints = state.remainingLoadedRoutePoints;
+        final routePoints = elevationProfilePointsFor(state);
         final reviewingRoute =
-            state.isRouteLoaded && !state.isRecording && routePoints.isNotEmpty;
+            state.isRouteLoaded &&
+            !state.showRecordedElevation &&
+            elevationProfilePointsFor(state).isNotEmpty;
 
         if (!reviewingRoute) {
+          final heights = elevationHeightsFor(
+            routePoints,
+            profile: elevationProfileForState(state),
+          );
+          final routeAltitude = latestFiniteElevation(heights);
           return _row(
             state.routeStats.totalDistance,
             state.routeStats.totalAscent,
             state.routeStats.totalDescent,
+            state.routeStats.maxSpeed,
+            state.routeStats.lowestPoint,
+            state.routeStats.highestPoint,
             speedMps: position?.speedMps,
-            altitude: position?.alt,
+            altitude: routePoints.isEmpty
+                ? (position?.alt.isFinite == true ? position!.alt : null)
+                : routeAltitude,
             showRouteStats: state.isRecording,
           );
         }
 
         final table = _tableFor(
           routePoints,
-          ActivityProfile.of(state.activityModel),
+          ActivityProfile.of(
+            state.loadedRouteActivityModel ?? state.activityModel,
+          ),
+          displayProfile: elevationProfileForState(state),
         );
         return BlocSelector<FlutterMapViewCubit, FlutterMapViewState, int>(
           selector: (viewState) => viewState.selectedRoutePointIndex,
@@ -760,9 +880,14 @@ class _GpsMetricsState extends State<_GpsMetrics> {
               table.distance[i],
               table.ascent[i],
               table.descent[i],
+              0,
+              0,
+              0,
               speedMps: position?.speedMps,
-              altitude: position?.alt,
-              showRouteStats: state.isRecording,
+              altitude: table.profileHeights[i].isFinite
+                  ? table.profileHeights[i]
+                  : null,
+              showRouteStats: true,
             );
           },
         );

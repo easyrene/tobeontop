@@ -297,8 +297,9 @@ class GPSFusionForegroundService : Service(), SensorEventListener {
                     fusionFilter = GPSImu3DFusionFilter(
                         originLat = location.latitude,
                         originLon = location.longitude,
-                        initialAltitude = lastKnownAltitude,
-                        activityModel = activityModel
+                        initialAltitude = if (location.hasAltitude()) location.altitude else null,
+                        activityModel = activityModel,
+                        initialAltitudeTimestampNanos = location.elapsedRealtimeNanos
                     )
                 } else {
                     filter.updateGps(
@@ -308,7 +309,8 @@ class GPSFusionForegroundService : Service(), SensorEventListener {
                         gpsSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else null,
                         gpsBearingRad = if (location.hasBearing())
                             Math.toRadians(location.bearing.toDouble()) else null,
-                        horizontalAccuracyMeters = location.accuracy.toDouble()
+                        horizontalAccuracyMeters = location.accuracy.toDouble(),
+                        timestampNanos = location.elapsedRealtimeNanos
                     )
                     latestGpsSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else 0.0
                     publishUpdate(filter, isGpsUpdate = true)

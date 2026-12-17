@@ -24,7 +24,7 @@ const _infoBodyStyle = TextStyle(color: Colors.white70);
 class CameraOrientationPage extends StatefulWidget {
   const CameraOrientationPage({super.key, this.visualPose});
 
-  static const int screenIndex = 4;
+  static const int screenIndex = 5;
   static const String route = '/camera-orientation';
 
   /// Optional input for a future image matcher. Publish null when tracking is

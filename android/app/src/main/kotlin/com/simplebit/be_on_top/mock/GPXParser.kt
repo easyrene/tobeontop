@@ -3,9 +3,31 @@ package com.simplebit.be_on_top.mock
 import android.util.Xml
 import org.xmlpull.v1.XmlPullParser
 import java.io.InputStream
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
 class GPXParser {
     companion object {
+        private const val FALLBACK_INTERVAL_MS = 1000.0
+        private val gpxTime = Regex(
+            """(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?"""
+        )
+
+        internal fun parseTimeMillis(text: String): Long? {
+            val match = gpxTime.matchEntire(text.trim()) ?: return null
+            val (seconds, fraction, zone) = match.destructured
+            val millis = fraction.take(3).padEnd(3, '0')
+            val offset = if (zone.isEmpty() || zone == "Z") "+0000" else zone.replace(":", "")
+            val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.ROOT)
+            format.isLenient = false
+            format.timeZone = TimeZone.getTimeZone("UTC")
+            return try {
+                format.parse("$seconds.$millis$offset")?.time
+            } catch (_: java.text.ParseException) {
+                null
+            }
+        }
 
         fun parseGpx(input: InputStream?): DoubleArray {
             val out = ArrayList<Double>()
@@ -15,9 +37,9 @@ class GPXParser {
             var inPoint = false
             var lat = 0.0
             var lon = 0.0
-            var ele = 0.0
-            var timeMs = -1L
-            var prevTimeMs = -1L
+            var ele = Double.NaN
+            var timeMs: Long? = null
+            var prevTimeMs: Long? = null
             var first = true
 
             var ev = parser.eventType
@@ -28,17 +50,13 @@ class GPXParser {
                             inPoint = true
                             lat = parser.getAttributeValue(null, "lat").toDouble()
                             lon = parser.getAttributeValue(null, "lon").toDouble()
-                            ele = 0.0
-                            timeMs = -1L
+                            ele = Double.NaN
+                            timeMs = null
                         }
 
-                        "ele" -> if (inPoint) ele = parser.nextText().trim().toDoubleOrNull() ?: 0.0
+                        "ele" -> if (inPoint) ele = parser.nextText().trim().toDoubleOrNull() ?: Double.NaN
                         "time" -> if (inPoint) {
-                            timeMs = 0;
-                                /*runCatching {
-                                    Instant.parse(parser.nextText().trim()).toEpochMilli()
-                                }
-                                    .getOrDefault(-1L)*/
+                            timeMs = parseTimeMillis(parser.nextText())
                         }
                     }
                 } else if (ev == XmlPullParser.END_TAG &&
@@ -46,10 +64,10 @@ class GPXParser {
                 ) {
                     val dt = when {
                         first -> 0.0
-                        timeMs >= 0 && prevTimeMs >= 0 && timeMs > prevTimeMs ->
+                        timeMs != null && prevTimeMs != null && timeMs > prevTimeMs ->
                             (timeMs - prevTimeMs).toDouble()
 
-                        else -> 1000.0
+                        else -> FALLBACK_INTERVAL_MS
                     }
                     out.add(lat); out.add(lon); out.add(ele); out.add(dt)
                     prevTimeMs = timeMs

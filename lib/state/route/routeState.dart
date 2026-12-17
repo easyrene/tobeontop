@@ -11,6 +11,8 @@ enum RouteStatus {
   externalRouteImportFailed,
   routeSaveFailed,
   routeDeleteFailed,
+  routePublicChecking,
+  routePublicFailed,
 }
 
 class RouteState extends BaseState {

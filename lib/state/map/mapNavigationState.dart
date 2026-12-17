@@ -53,6 +53,8 @@ class MapNavigationState extends Equatable {
   final int totalDuration;
   final bool energySaving;
   final ActivityModel activityModel;
+  final ActivityModel? recordingActivityModel;//todo 2 verschiedene modells soll nur eins sein
+  final ActivityModel? loadedRouteActivityModel;
   final DownloadStatus dlStatus;
   final double downloadProgress;
   final bool downloadPulseOn;
@@ -69,6 +71,18 @@ class MapNavigationState extends Equatable {
   final List<Uint8List> selectedWaypointPhotos;
   final int selectedWaypointPhotoIndex;
   final String? waypointPhotoError;
+
+  List<RoutePoint> get loadedRoutePoints {
+    final fullRoute = routeResult?.routePoints;
+    return fullRoute != null && fullRoute.isNotEmpty
+        ? fullRoute
+        : remainingLoadedRoutePoints;
+  }
+
+  bool get showRecordedElevation =>
+      isRecording ||
+      (recordedRoutePoints.isNotEmpty &&
+          (!isRouteLoaded || recordingActivityModel != null));
 
   const MapNavigationState({
     this.downloadProgress = 0,
@@ -97,6 +111,8 @@ class MapNavigationState extends Equatable {
     this.totalDuration = 0,
     this.energySaving = false,
     this.activityModel = ActivityModel.hiking,
+    this.recordingActivityModel,
+    this.loadedRouteActivityModel,
     this.trackingPoints = const [],
     this.recordedRoutePoints = const [],
     this.remainingLoadedRoutePoints = const [],
@@ -141,6 +157,8 @@ class MapNavigationState extends Equatable {
     int? totalDuration,
     bool? energySaving,
     ActivityModel? activityModel,
+    ActivityModel? recordingActivityModel,
+    ActivityModel? loadedRouteActivityModel,
     List<LatLng>? trackingPoints,
     List<RoutePoint>? recordedRoutePoints,
     List<RoutePoint>? remainingLoadedRoutePoints,
@@ -184,6 +202,8 @@ class MapNavigationState extends Equatable {
       totalDuration: totalDuration ?? this.totalDuration,
       energySaving: energySaving ?? this.energySaving,
       activityModel: activityModel ?? this.activityModel,
+      recordingActivityModel: recordingActivityModel ?? this.recordingActivityModel,
+      loadedRouteActivityModel: clearRoute ? null : loadedRouteActivityModel ?? this.loadedRouteActivityModel,
       trackingPoints: trackingPoints ?? this.trackingPoints,
       recordedRoutePoints: recordedRoutePoints ?? this.recordedRoutePoints,
       remainingLoadedRoutePoints: clearRoute
@@ -238,6 +258,8 @@ class MapNavigationState extends Equatable {
     isSavedRecordingDisplayed,
     routeStats,
     activityModel,
+    recordingActivityModel,
+    loadedRouteActivityModel,
     showRouteWaypoints,
     selectedWaypoint,
     selectedWaypointPhotos,

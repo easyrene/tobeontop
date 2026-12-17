@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 class MapUiStyles {
   static const Color accent = Color(0xFF00A8E8);
+  static const Color speedBtn = Color(0xFF80D0F3);
   static const Color speedDial = Colors.blue;
   static const Color panel = Color(0xFF050505);
   static const Color mutedText = Color(0xFFB8C2C8);
@@ -32,6 +33,11 @@ class MapUiStyles {
   );
   static const TextStyle highlightedMetricLabel = TextStyle(
     color: speedDial,
+    fontSize: 16,
+    fontWeight: FontWeight.w600,
+  );
+  static const TextStyle mediumMetricLabel = TextStyle(
+    color: speedBtn,
     fontSize: 16,
     fontWeight: FontWeight.w600,
   );

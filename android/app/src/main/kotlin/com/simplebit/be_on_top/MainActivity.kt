@@ -106,11 +106,15 @@ class MainActivity : FlutterActivity() {
                 originalGpsLatitude: Double?, originalGpsLongitude: Double?,
                 originalGpsSpeedMps: Float?, originalGpsBearingRadians: Double?,
                 originalGpsAccuracyMeters: Float?, originalGpsAltitudeMeters: Double?,
+                gpsMeasurementTimeMs: Long?,
                 gpsMeasurementElapsedMs: Long?,
+                gpsMeasurementElapsedNanos: Long?,
                 gpsReplayRunId: Long?,
                 isGpsUpdate: Boolean,
                 altitudeEpoch: Int,
-                isMock: Boolean
+                inMotion: Boolean,
+                steps: Int,
+                isMock: Boolean,
             ) {
                 sink.success(sanitizeForFlutter(mapOf(
                     "id" to id,
@@ -128,13 +132,17 @@ class MainActivity : FlutterActivity() {
                     "originalGpsBearingRadians" to originalGpsBearingRadians,
                     "originalGpsAccuracyMeters" to originalGpsAccuracyMeters,
                     "originalGpsAltitudeMeters" to originalGpsAltitudeMeters,
+                    "gpsMeasurementTimeMs" to gpsMeasurementTimeMs,
                     "gpsMeasurementElapsedMs" to gpsMeasurementElapsedMs,
+                    "gpsMeasurementElapsedNanos" to gpsMeasurementElapsedNanos,
                     "gpsReplayRunId" to gpsReplayRunId,
                     "altitudeEpoch" to altitudeEpoch,
                     "isMock" to isMock,
                     "isGpsUpdate" to isGpsUpdate,
                     "totalSat" to satelliteHelper.total,
-                    "used" to satelliteHelper.used
+                    "used" to satelliteHelper.used,
+                    "steps" to steps,
+                    "inMotion" to inMotion
                 )))
             }
         }

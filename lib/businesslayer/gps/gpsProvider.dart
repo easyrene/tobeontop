@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:be_on_top/domainlayer/fustionUpdate.dart';
 import 'package:flutter/services.dart';
@@ -48,8 +49,8 @@ class GPSProvider {
     await gpsFusion.startTrackingEnergySaving(activityModel);
   }
 
-  Future<void> startMockEnergySaving([String? activityModel]) async {
-    await gpsFusion.startMockGpx();
+  Future<void> startMockEnergySaving(String activityModel, {String? asset, Uint8List? gpx}) async {
+    await gpsFusion.startMockGpx(activityModel, asset: asset, gpx: gpx);
   }
 
   Future<void> startTracking([String? activityModel]) async {

@@ -63,6 +63,9 @@ class FlutterMapViewCubit extends Cubit<FlutterMapViewState> {
   }) : super(
          FlutterMapViewState(
            following: !_isReviewing(initialState),
+           selectedRoutePointIndex: _firstValidIndex(
+             initialState.loadedRoutePoints,
+           ),
            routeId: initialState.routeResult?.id,
          ),
        ) {
@@ -82,24 +85,37 @@ class FlutterMapViewCubit extends Cubit<FlutterMapViewState> {
   LatLng? _pendingRouteCenter;
 
   static bool _isReviewing(MapNavigationState state) =>
-      state.routeResult != null && state.isRouteLoaded && !state.isRecording;
+      state.isRouteLoaded &&
+      !state.showRecordedElevation &&
+      state.loadedRoutePoints.any((point) => point.hasValidCoordinates);
+
+  static int _firstValidIndex(List<RoutePoint> points) {
+    final index = points.indexWhere((point) => point.hasValidCoordinates);
+    return index < 0 ? 0 : index;
+  }
 
   static LatLng? _routeStart(MapNavigationState state) {
-    final points = state.routeResult?.routePoints;
-    final start = points != null && points.isNotEmpty
-        ? points.first
-        : state.remainingLoadedRoutePoints.isNotEmpty
-        ? state.remainingLoadedRoutePoints.first
-        : null;
+    final points = state.loadedRoutePoints;
+    final start = points
+        .where((point) => point.hasValidCoordinates)
+        .firstOrNull;
     return start == null ? null : LatLng(start.latitude, start.longitude);
   }
 
-  static int _nearestIndex(List<RoutePoint> points, LatLng location) {
-    if (points.isEmpty) return 0;
+  static int? _nearestIndex(List<RoutePoint> points, LatLng location) {
+    if (!location.latitude.isFinite ||
+        !location.longitude.isFinite ||
+        location.latitude < -90 ||
+        location.latitude > 90 ||
+        location.longitude < -180 ||
+        location.longitude > 180) {
+      return null;
+    }
     final cosLat = math.cos(location.latitude * math.pi / 180.0);
-    var nearest = 0;
+    int? nearest;
     var nearestDistance = double.infinity;
     for (var i = 0; i < points.length; i++) {
+      if (!points[i].hasValidCoordinates) continue;
       final dy = points[i].latitude - location.latitude;
       final dx = (points[i].longitude - location.longitude) * cosLat;
       final distance = dx * dx + dy * dy;
@@ -123,17 +139,22 @@ class FlutterMapViewCubit extends Cubit<FlutterMapViewState> {
         routeId != state.routeId ||
         !identical(mapState.routeResult, _routeResult) ||
         !identical(mapState.remainingLoadedRoutePoints, _remainingRoutePoints);
+    final reviewModeChanged = reviewing != _wasReviewing;
     if (routeChanged) {
       _routeResult = mapState.routeResult;
       _remainingRoutePoints = mapState.remainingLoadedRoutePoints;
+    }
+    if (routeChanged || reviewModeChanged) {
       emit(
         state.copyWith(
           routeId: routeId,
           clearRouteId: routeId == null,
-          selectedRoutePointIndex: 0,
+          selectedRoutePointIndex: routeChanged
+              ? _firstValidIndex(mapState.loadedRoutePoints)
+              : null,
           following: reviewing
               ? false
-              : routeId == null
+              : reviewModeChanged || routeId == null
               ? true
               : state.following,
         ),
@@ -170,8 +191,9 @@ class FlutterMapViewCubit extends Cubit<FlutterMapViewState> {
 
     final mapOffset = renderObject.globalToLocal(event.position);
     final location = controller.camera.screenOffsetToLatLng(mapOffset);
-    final points = mapBloc.state.remainingLoadedRoutePoints;
+    final points = mapBloc.state.loadedRoutePoints;
     final index = _nearestIndex(points, location);
+    if (index == null) return;
     if (index != state.selectedRoutePointIndex) {
       emit(state.copyWith(selectedRoutePointIndex: index));
     }
@@ -204,6 +226,15 @@ class FlutterMapViewCubit extends Cubit<FlutterMapViewState> {
 
   void waypointCreated() {
     emit(state.copyWith(waypointRevision: state.waypointRevision + 1));
+  }
+
+  void selectRoutePointIndex(int index) {
+    final points = mapBloc.state.loadedRoutePoints;
+    if (points.isEmpty) return;
+    final clamped = index.clamp(0, points.length - 1).toInt();
+    if (!points[clamped].hasValidCoordinates) return;
+    if (clamped == state.selectedRoutePointIndex) return;
+    emit(state.copyWith(selectedRoutePointIndex: clamped));
   }
 
   void _followIfNeeded(MapNavigationState mapState) {

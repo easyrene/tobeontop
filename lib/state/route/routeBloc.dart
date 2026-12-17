@@ -27,10 +27,10 @@ const double _waypointFallbackMeters = 50;
 
 class RouteBloc extends Bloc<RouteEvent, RouteState> {
   RouteBloc({
-    RouteLogic? routeLogic,
+    RouteExImport? routeLogic,
     TrackProvider? trackProvider,
     bool Function()? isAuthenticated,
-  }) : _routeLogic = routeLogic ?? RouteLogic(),
+  }) : _routeLogic = routeLogic ?? RouteExImport(),
        _trackProvider = trackProvider,
        _isAuthenticated = isAuthenticated ?? (() => false),
        super(const RouteState(resultList: [])) {
@@ -41,6 +41,7 @@ class RouteBloc extends Bloc<RouteEvent, RouteState> {
     on<ImportRouteFromClipboard>(_onImportRouteFromClipboard);
     on<ImportExternalRouteFile>(_onImportExternalRouteFile);
     on<ExternalRouteFileOpenFailed>(_onExternalRouteFileOpenFailed);
+    on<MakeRoutePublic>(_onMakeRoutePublic);
     if (defaultTargetPlatform == TargetPlatform.android ||
         defaultTargetPlatform == TargetPlatform.iOS) {
       _routeFileSubscription = _routeFileEventChannel
@@ -54,7 +55,7 @@ class RouteBloc extends Bloc<RouteEvent, RouteState> {
     }
   }
 
-  final RouteLogic _routeLogic;
+  final RouteExImport _routeLogic;
   final TrackProvider? _trackProvider;
   final bool Function() _isAuthenticated;
   StreamSubscription<dynamic>? _routeFileSubscription;
@@ -93,49 +94,52 @@ class RouteBloc extends Bloc<RouteEvent, RouteState> {
 
     final repository = BusinessRepository.get();
     try {
+      final saveOffline = event.saveOffline ?? !event.saveOnline;
+      if (!event.saveOnline && !saveOffline) {
+        throw Exception('Mindestens ein Speicherziel muss aktiviert sein.');
+      }
+      if (event.saveOnline && !_isAuthenticated()) {
+        throw Exception('Online-Speichern ist nur angemeldet möglich.');
+      }
+
+      if (saveOffline) {
+        repository.saveRecordedRouteResult(event.result);
+        final matches = _matchWaypoints(
+          event.result.routePoints,
+          repository.getTempWaypoints(),
+        );
+        for (final (waypoint, point) in matches) {
+          repository.updateWaypoint(waypoint, point);
+        }
+      }
+
+      RouteResult? savedTrack;
       if (event.saveOnline) {
         final provider = _trackProvider;
         if (provider == null || !_isAuthenticated()) {
           throw Exception('Online-Speichern ist nur angemeldet möglich.');
         }
         _attachTemporaryWaypoints(event.result, repository.getTempWaypoints());
-        final savedTrack = await provider
+        savedTrack = await provider
             .saveTrack(event.result)
             .timeout(_uploadTimeout);
-        final list = [
-          ...repository.getAllResults(),
-          ...state.resultList.where(
-            (track) => track.isOnline && track.onlineId != savedTrack.onlineId,
-          ),
-          savedTrack,
-        ];
-        emit(
-          state.copyWith(
-            RouteStatus.routeSaved,
-            state.updateCnt + 1,
-            list,
-            clearErrorMessage: true,
-          ),
-        );
-        return;
       }
 
-      repository.saveRecordedRouteResult(event.result);
-      final matches = _matchWaypoints(
-        event.result.routePoints,
-        repository.getTempWaypoints(),
-      );
-      for (final (waypoint, point) in matches) {
-        repository.updateWaypoint(waypoint, point);
-      }
+      final localRoutes = repository.getAllResults();
+      final onlineRoutes = <RouteResult>[
+        ...state.resultList.where((route) => route.isOnline),
+        ?savedTrack,
+      ];
+      final list = _mergeLocalAndOnlineRoutes(localRoutes, onlineRoutes);
       emit(
         state.copyWith(
           RouteStatus.routeSaved,
           state.updateCnt + 1,
-          repository.getAllResults(),
+          list,
           clearErrorMessage: true,
         ),
       );
+      return;
     } catch (error, stackTrace) {
       // Bewusst auch `Error`s (z. B. StateError, RangeError): Mit
       // `on Exception` blieb die UI bei solchen Fehlern ohne Rückmeldung
@@ -225,6 +229,67 @@ class RouteBloc extends Bloc<RouteEvent, RouteState> {
     return matches;
   }
 
+  static bool _routesMatch(RouteResult local, RouteResult online) {
+    if (local.name.trim().toLowerCase() != online.name.trim().toLowerCase()) {
+      return false;
+    }
+
+    final localPoints = local.routePoints;
+    final onlinePoints = online.routePoints;
+    if (localPoints.length != onlinePoints.length) return false;
+    if (localPoints.isEmpty) return onlinePoints.isEmpty;
+
+    // Die Samples prüfen die Route zusätzlich zum Namen ab, damit zwei lokal
+    // gespeicherte Routen mit gleichem Namen nicht versehentlich zusammengeführt
+    // werden. Die Koordinaten dürfen wegen Server-/GPS-Rundung leicht abweichen.
+    const maxCoordinateDelta = 0.0001; // ungefähr 11 m
+    final sampleCount = localPoints.length < 5 ? localPoints.length : 5;
+    for (var i = 0; i < sampleCount; i++) {
+      final index = sampleCount == 1
+          ? 0
+          : i * (localPoints.length - 1) ~/ (sampleCount - 1);
+      final localPoint = localPoints[index];
+      final onlinePoint = onlinePoints[index];
+      if ((localPoint.latitude - onlinePoint.latitude).abs() >
+              maxCoordinateDelta ||
+          (localPoint.longitude - onlinePoint.longitude).abs() >
+              maxCoordinateDelta) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static List<RouteResult> _mergeLocalAndOnlineRoutes(
+    Iterable<RouteResult> localRoutes,
+    Iterable<RouteResult> onlineRoutes,
+  ) {
+    final merged = <RouteResult>[];
+    final unmatchedLocal = localRoutes.toList();
+
+    for (final online in onlineRoutes) {
+      RouteResult? match;
+      for (var i = 0; i < unmatchedLocal.length; i++) {
+        if (_routesMatch(unmatchedLocal[i], online)) {
+          match = unmatchedLocal.removeAt(i);
+          break;
+        }
+      }
+
+      if (match != null) {
+        match.isOnline = true;
+        match.onlineId = online.onlineId;
+        match.isPublic = online.isPublic;
+        merged.add(match);
+      } else {
+        merged.add(online);
+      }
+    }
+
+    merged.insertAll(0, unmatchedLocal);
+    return merged;
+  }
+
   Future<void> _onDeleteTrack(
     DeleteTrack event,
     Emitter<RouteState> emit,
@@ -273,10 +338,12 @@ class RouteBloc extends Bloc<RouteEvent, RouteState> {
           ? await _trackProvider?.loadTracks() ?? <RouteResult>[]
           : <RouteResult>[];
       emit(
-        state.copyWith(RouteStatus.listLoaded, state.updateCnt + 1, [
-          ...localRoutes,
-          ...onlineRoutes,
-        ], clearErrorMessage: true),
+        state.copyWith(
+          RouteStatus.listLoaded,
+          state.updateCnt + 1,
+          _mergeLocalAndOnlineRoutes(localRoutes, onlineRoutes),
+          clearErrorMessage: true,
+        ),
       );
     } on Exception catch (error) {
       emit(
@@ -377,14 +444,107 @@ class RouteBloc extends Bloc<RouteEvent, RouteState> {
   }) async {
     final repository = BusinessRepository.get();
     repository.saveRouteResult(route);
+    final onlineRoutes = state.resultList
+        .where((route) => route.isOnline)
+        .toList();
     emit(
       state.copyWith(
         status,
         state.updateCnt + 1,
-        repository.getAllResults(),
+        _mergeLocalAndOnlineRoutes(repository.getAllResults(), onlineRoutes),
         clearErrorMessage: true,
       ),
     );
+  }
+
+  Future<void> _onMakeRoutePublic(
+    MakeRoutePublic event,
+    Emitter<RouteState> emit,
+  ) async {
+    emit(
+      state.copyWith(
+        RouteStatus.routePublicChecking,
+        state.updateCnt + 1,
+        state.resultList,
+        clearErrorMessage: true,
+      ),
+    );
+
+    try {
+      final provider = _trackProvider;
+      if (provider == null) {
+        emit(
+          state.copyWith(
+            RouteStatus.routePublicFailed,
+            state.updateCnt + 1,
+            null,
+            errorMessage:
+                'Die Route konnte nicht öffentlich freigegeben werden.',
+          ),
+        );
+        return;
+      }
+
+      try {
+        RouteResult savedRoute;
+        if (event.route.isOnline && event.route.onlineId != null) {
+          savedRoute = event.route;
+          await provider.setTrackPublic(event.route.onlineId!);
+        } else {
+          if (!_isAuthenticated()) {
+            throw Exception(
+              'Für das Teilen muss die Route online gespeichert werden. Bitte anmelden.',
+            );
+          }
+          savedRoute = await provider
+              .saveTrack(event.route)
+              .timeout(_uploadTimeout);
+          if (savedRoute.onlineId == null) {
+            throw Exception('Die Serverantwort enthält keine Route-ID.');
+          }
+          await provider.setTrackPublic(savedRoute.onlineId!);
+        }
+
+        savedRoute.isOnline = true;
+        savedRoute.isPublic = true;
+
+        final localRoutes = BusinessRepository.get().getAllResults();
+        final onlineRoutes = <RouteResult>[
+          ...state.resultList.where(
+            (route) => route.isOnline && route.onlineId != savedRoute.onlineId,
+          ),
+          savedRoute,
+        ];
+        emit(
+          state.copyWith(
+            RouteStatus.routeSaved,
+            state.updateCnt + 1,
+            _mergeLocalAndOnlineRoutes(localRoutes, onlineRoutes),
+            clearErrorMessage: true,
+          ),
+        );
+      } on Exception catch (error, stackTrace) {
+        debugPrint('Öffentliches Teilen fehlgeschlagen: $error\n$stackTrace');
+        emit(
+          state.copyWith(
+            RouteStatus.routePublicFailed,
+            state.updateCnt + 1,
+            null,
+            errorMessage:
+                'Route konnte nicht öffentlich freigegeben werden: $error',
+          ),
+        );
+      }
+    } on Exception {
+      emit(
+        state.copyWith(
+          RouteStatus.routePublicFailed,
+          state.updateCnt + 1,
+          null,
+          errorMessage: 'Die Route konnte nicht öffentlich freigegeben werden.',
+        ),
+      );
+    }
   }
 
   @override

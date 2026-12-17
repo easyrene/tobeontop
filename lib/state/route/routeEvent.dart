@@ -15,13 +15,14 @@ class GetAllRouteResults extends RouteEvent {
 }
 
 class SaveTrack extends RouteEvent {
-  const SaveTrack(this.result, {this.saveOnline = false});
+  const SaveTrack(this.result, {this.saveOnline = false, this.saveOffline});
 
   final RouteResult result;
   final bool saveOnline;
+  final bool? saveOffline;
 
   @override
-  List<Object?> get props => [result, saveOnline];
+  List<Object?> get props => [result, saveOnline, saveOffline];
 }
 
 class DeleteTrack extends RouteEvent {
@@ -65,4 +66,13 @@ class ExternalRouteFileOpenFailed extends RouteEvent {
 
   @override
   List<Object?> get props => [message];
+}
+
+class MakeRoutePublic extends RouteEvent {
+  const MakeRoutePublic(this.route);
+
+  final RouteResult route;
+
+  @override
+  List<Object?> get props => [route];
 }

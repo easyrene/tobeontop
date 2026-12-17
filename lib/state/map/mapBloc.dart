@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:be_on_top/businesslayer/basic/basicFunctions.dart';
 import 'package:be_on_top/businesslayer/basic/basicConverter.dart';
@@ -19,7 +20,10 @@ import 'package:be_on_top/state/route/routeBloc.dart';
 import 'package:be_on_top/state/route/routeEvent.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/services.dart' show rootBundle, SystemNavigator;
+import 'package:flutter/foundation.dart'
+    show debugPrint, kDebugMode, ValueListenable, ValueNotifier;
+import 'package:flutter/services.dart'
+    show PlatformException, rootBundle, SystemNavigator;
 import 'package:latlong2/latlong.dart';
 import 'package:mapsforge_flutter/mapsforge.dart' show MapModel, MapModelHelper;
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -32,6 +36,7 @@ import 'mapNavigationEvent.dart';
 import 'mapNavigationState.dart';
 import 'appendOnlyList.dart';
 import 'trackingEngine.dart';
+import 'gpsElevationComparison.dart';
 import 'package:logging/logging.dart';
 
 const String kOfflineMapAsset = 'assets/maps/openhiking-austria.map';
@@ -40,6 +45,11 @@ const String kOfflineMapAsset = 'assets/maps/openhiking-austria.map';
 /// Asset die Versionsnummer erhöhen, dann wird sie neu kopiert.
 const String kOfflineMapFileName = 'openhiking-austria-v1.map';
 final log = Logger('MapLogger');
+
+typedef GpsElevationDiagnostics = ({
+  GpsElevationComparisonSnapshot? current,
+  GpsElevationComparisonSnapshot? lastReplay,
+});
 
 class MapBloc extends Bloc<MapEvent, MapNavigationState>
     with WidgetsBindingObserver {
@@ -147,15 +157,37 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
   DemDownloadProvider? _demDownloader;
 
   (Object?, int) get terrainDataVersion => (_dem, _dem?.revision ?? 0);
-  double? terrainElevationAt(double latitude, double longitude) => _dem?.elevation(latitude, longitude);
+  double? terrainElevationAt(double latitude, double longitude) =>
+      _dem?.elevation(latitude, longitude);
 
   /// Berechnungslogik (Distanz, Höhe, Geschwindigkeit, Dauer), ohne Bloc-Bezug.
   late final TrackingEngine _engine = TrackingEngine(
     elevationAt: (lat, lon) => _dem?.elevation(lat, lon),
     onGpsFix: _ensureDem,
+    compareGpsElevation: kDebugMode,
+    replayElevationAt: kDebugMode
+        ? (lat, lon) => _dem?.elevationUncached(lat, lon)
+        : null,
   );
 
+  late final _gpsElevationDiagnostics = ValueNotifier<GpsElevationDiagnostics>((
+    current: null,
+    lastReplay: null,
+  ));
+  ValueListenable<GpsElevationDiagnostics> get gpsElevationDiagnostics =>
+      _gpsElevationDiagnostics;
+
+  void _publishGpsElevationDiagnostics() {
+    if (!kDebugMode) return;
+    // Ein Replay-Fix kann für die Diagnose gültig sein, ohne den offiziellen State zu ändern.
+    _gpsElevationDiagnostics.value = (
+      current: _engine.gpsElevationComparison,
+      lastReplay: _engine.lastReplayElevationComparison,
+    );
+  }
+
   bool updatesPending = false;
+  RouteStats? _unclosedRecordingStats;
   bool? allowDem;
   bool _locationPermissionGranted = false;
   Future<void>? _permissionRequest;
@@ -496,9 +528,18 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
   }
 
   Future<void> _onDebug(Debug event, Emitter<MapNavigationState> emit) async {
-    resetTrackingInternals();
-    await _gpsProvider.getPositionUpdates(updatePosition, errorPosition);
-    await _gpsProvider.startMockEnergySaving();
+    emit(state.copyWith(clearError: true));
+    final profile = ActivityProfile.activityModelName(state.activityModel);
+    try {
+      await _gpsProvider.getPositionUpdates(updatePosition, errorPosition);
+      await _gpsProvider.startMockEnergySaving(
+        profile,
+        asset: event.asset,
+        gpx: event.gpx,
+      );
+    } on PlatformException catch (error) {
+      emit(state.copyWith(errorMessage: error.message ?? error.code));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -529,11 +570,16 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
   ) {
     final elapsed = _watch.elapsedMilliseconds;
     _watch.stop();
+    final stats = _finalizeRecordingElevation();
+    _unclosedRecordingStats = stats.elevationLoopClosed
+        ? state.routeStats
+        : null;
     emit(
       state.copyWith(
         isRecording: false,
         activityModel: activityModel,
         totalDuration: elapsed,
+        routeStats: stats,
       ),
     );
   }
@@ -544,13 +590,16 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
   ) {
     final startsNewTracking =
         state.isSavedRecordingDisplayed || state.recordedRoutePoints.isEmpty;
+    final recordingModel = startsNewTracking
+        ? activityModel ?? state.activityModel
+        : state.recordingActivityModel ?? state.activityModel;
     _watch
       ..reset()
       ..start();
     if (startsNewTracking) {
       resetTrackingInternals();
     } else {
-      _engine.resetDurations();
+      _engine.resumeRecording();
     }
 
     final position = state.isRouteLoaded && startsNewTracking
@@ -560,7 +609,7 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
       //new Track manager
       TrackHandler().createNewRoute();
     }
-    if (position != null) {
+    if (position != null && startsNewTracking) {
       TrackHandler().addTrackPointStart(position);
     }
 
@@ -574,22 +623,56 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
     if (position != null) {
       if (points.isEmpty) points.add(LatLng(position.lat, position.lon));
       if (routePoints.isEmpty) {
-        routePoints.add(TrackingEngine.toRoutePoint(position));
+        routePoints.add(
+          _engine.recordingStartPoint(
+            position,
+            ActivityProfile.of(recordingModel),
+          ),
+        );
       }
     }
 
+    final previousStats = _unclosedRecordingStats;
+    _unclosedRecordingStats = null;
     emit(
       state.copyWith(
         isRecording: true,
         clearRoute: state.isSavedRecordingDisplayed && !state.isRouteLoaded,
         isSavedRecordingDisplayed: false,
         activityModel: activityModel,
+        recordingActivityModel: recordingModel,
         movementDuration: 0,
         totalDuration: 0,
         trackingPoints: points,
         recordedRoutePoints: routePoints,
-        routeStats: startsNewTracking ? const RouteStats() : state.routeStats,
+        routeStats: startsNewTracking
+            ? const RouteStats()
+            : previousStats == null
+            ? state.routeStats
+            : state.routeStats.copyWith(
+                totalAscent: previousStats.totalAscent,
+                totalDescent: previousStats.totalDescent,
+                elevationLoopClosed: false,
+              ),
       ),
+    );
+  }
+
+  RouteStats _finalizeRecordingElevation() {
+    final stats = state.routeStats;
+    if (stats.elevationLoopClosed || state.recordedRoutePoints.isEmpty)
+      return stats;
+    final progress = RouteElevationProgress(
+      state.recordedRoutePoints,
+      profile: ActivityProfile.of(
+        state.recordingActivityModel ?? state.activityModel,
+      ),
+    );
+    if (!progress.loopClosed) return stats;
+    return stats.copyWith(
+      totalAscent: progress.ascent.last,
+      totalDescent: progress.descent.last,
+      elevationLoopClosed: true,
     );
   }
 
@@ -601,20 +684,33 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
     final totalDuration = _watch.isRunning
         ? _watch.elapsedMilliseconds
         : state.totalDuration;
+    final routeStats = _finalizeRecordingElevation();
     _watch
       ..stop()
       ..reset();
     final route = RouteResult()
       ..name = event.name.trim()
-      ..date = DateTime.now();
+      ..date = DateTime.now()
+      ..activityProfileKey = ActivityProfile.activityModelName(
+        state.recordingActivityModel ?? state.activityModel,
+      )
+      ..durationMilliseconds = totalDuration;
+    route.routeStats = routeStats;
     route.routePoints.addAll(state.recordedRoutePoints);
-    _routeBloc.add(SaveTrack(route, saveOnline: event.saveOnline));
+    _routeBloc.add(
+      SaveTrack(
+        route,
+        saveOnline: event.saveOnline,
+        saveOffline: event.saveOffline ?? !event.saveOnline,
+      ),
+    );
     emit(
       state.copyWith(
         status: MapStatus.idle,
         isRecording: false,
         isSavedRecordingDisplayed: true,
         totalDuration: totalDuration,
+        routeStats: routeStats,
         route: state.isRouteLoaded ? null : route,
       ),
     );
@@ -628,6 +724,7 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
       ..stop()
       ..reset();
     TrackHandler().discardRoute();
+    _unclosedRecordingStats = null;
     _routeBloc.discardTemporaryWaypoints();
     emit(
       state.copyWith(
@@ -647,13 +744,18 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
     LoadRouteResult event,
     Emitter<MapNavigationState> emit,
   ) {
-    _engine.resetAll();
+    resetTrackingInternals();
+    _unclosedRecordingStats = null;
 
     final points = event.routeResult.routePoints.toList();
+    final loadedModel =
+        ActivityProfile.modelForKey(event.routeResult.activityProfileKey) ??
+        state.activityModel;
     if (points.isEmpty) {
       emit(
         state.copyWith(
           route: event.routeResult,
+          loadedRouteActivityModel: loadedModel,
           isRouteLoaded: true,
           trackingPoints: const [],
           recordedRoutePoints: const [],
@@ -669,7 +771,7 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
 
     final summary = TrackingEngine.summarize(
       points,
-      profile: ActivityProfile.of(state.activityModel),
+      profile: ActivityProfile.of(loadedModel),
     );
     _engine.seedSpeedSamples(summary.sampleCount, summary.speedTotal);
 
@@ -677,6 +779,7 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
     emit(
       state.copyWith(
         route: event.routeResult,
+        loadedRouteActivityModel: loadedModel,
         isRouteLoaded: true,
         trackingPoints: const [],
         recordedRoutePoints: const [],
@@ -701,6 +804,7 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
 
   void _resetTracking(ResetState event, Emitter<MapNavigationState> emit) {
     resetTrackingInternals();
+    _unclosedRecordingStats = null;
     emit(
       state.copyWith(
         routeStats: state.routeStats.copyWith(
@@ -713,6 +817,8 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
           speed: 0,
           lowestPoint: 0,
           highestPoint: 0,
+          hasElevation: false,
+          elevationLoopClosed: false,
         ),
         movementDuration: 0,
         totalDuration: 0,
@@ -720,9 +826,15 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
     );
   }
 
-  void resetTrackingVariables() => _engine.resetVariables();
+  void resetTrackingVariables() {
+    _engine.resetVariables();
+    _publishGpsElevationDiagnostics();
+  }
 
-  void resetTrackingInternals() => _engine.resetAll();
+  void resetTrackingInternals() {
+    _engine.resetAll();
+    _publishGpsElevationDiagnostics();
+  }
 
   // ---------------------------------------------------------------------------
   // Positions-Updates
@@ -853,7 +965,9 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
 
   void _onAddMissing(AddMissing event, Emitter<MapNavigationState> emit) {
     final FusionUpdate? latest;
-    if (event.points.isEmpty) {
+    if (event.position != null) {
+      latest = event.position;
+    } else if (event.points.isEmpty) {
       latest = state.currentPosition;
     } else {
       final last = event.points.last;
@@ -868,6 +982,12 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
         alt: last.altitude,
         heading: TrackingEngine.radiansToDegrees(last.yawRad),
         isGpsUpdate: true,
+        originalGpsLatitude: last.origLatitude,
+        originalGpsLongitude: last.origLongitude,
+        originalGpsAltitudeMeters: last.origAltitude.isFinite
+            ? last.origAltitude
+            : null,
+        useAltitudeAsRawFallback: false,
       );
     }
     emit(
@@ -883,11 +1003,14 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
   }
 
   /// Für den Resume-Pfad: berechnet die versäumten Updates ohne emit.
-  (List<RoutePoint>, List<LatLng>, RouteStats, List<RoutePoint>)
-  calculateRouteStats(List<FusionUpdate> updates) {
+  (List<RoutePoint>, List<LatLng>, RouteStats, List<RoutePoint>, FusionUpdate?)
+  calculateRouteStats(
+    List<FusionUpdate> updates, {
+    TrackingProcessDiagnostics? diagnostics,
+  }) {
     final sorted = List<FusionUpdate>.from(updates)
       ..sort((a, b) => a.id.compareTo(b.id));
-    final p = _process(sorted);
+    final p = _process(sorted, diagnostics: diagnostics);
 
     final track = appendTo(state.trackingPoints, p.newTrack);
     final points = appendTo(state.recordedRoutePoints, p.newPoints);
@@ -902,7 +1025,7 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
     TrackHandler().recordedPoints = track;
     TrackHandler().stats = stats;
     //_recordEditor.routeStats = stats;
-    return (points, track, stats, remaining);
+    return (points, track, stats, remaining, p.position);
   }
 
   List<FusionUpdate> _takeBuffered() {
@@ -912,8 +1035,11 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
     return buffered;
   }
 
-  TrackingProgress _process(Iterable<FusionUpdate> updates) {
-    return _engine.process(
+  TrackingProgress _process(
+    Iterable<FusionUpdate> updates, {
+    TrackingProcessDiagnostics? diagnostics,
+  }) {
+    final progress = _engine.process(
       updates,
       initial: TrackingProgress(
         state.routeStats,
@@ -922,12 +1048,19 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
         state.totalDuration,
       ),
       context: TrackingContext(
-        profile: ActivityProfile.of(state.activityModel),
+        profile: ActivityProfile.of(
+          state.isRecording
+              ? state.recordingActivityModel ?? state.activityModel
+              : state.activityModel,
+        ),
         isRecording: state.isRecording,
         isMoving: state.isMoving,
         demDownloadAllowed: _demPolicy.allowed,
       ),
+      diagnostics: diagnostics,
     );
+    _publishGpsElevationDiagnostics();
+    return progress;
   }
 
   RouteStats _buildStats(RouteStats base, TrackingProgress p) => base.copyWith(
@@ -940,6 +1073,7 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
     totalDescent: p.descent,
     highestPoint: p.highest,
     lowestPoint: p.lowest,
+    hasElevation: p.hasElevation,
   );
 
   // ---------------------------------------------------------------------------
@@ -1013,7 +1147,6 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
     } else if ((state == AppLifecycleState.inactive ||
             state == AppLifecycleState.paused) &&
         this.state.isRecording) {
-      // inactive / paused: Updates puffern, bis die App wieder im Vordergrund ist
       updatesPending = true;
     }
   }
@@ -1025,27 +1158,102 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
       await _gpsProvider.acknowledgeAllPendingUpdates();
       return;
     }
-
-    updatesPending = true;
     try {
-      final pending = [...await _gpsProvider.getPendingUpdates()]
-        ..sort((a, b) => a.id.compareTo(b.id));
+      final pending = [...await _gpsProvider.getPendingUpdates()];
+      final cached = List<FusionUpdate>.of(TrackHandler().pointCache);
       final lastId = pending.isEmpty ? 0 : pending.last.id;
 
-      final missed = [...pending, ...TrackHandler().pointCache]
-        ..sort((a, b) => a.id.compareTo(b.id));
+      final missed = [...pending, ...cached];
       TrackHandler().clearCache();
 
       if (missed.isNotEmpty) {
-        final result = calculateRouteStats(missed);
-        add(AddMissing(result.$1, result.$2, result.$3, result.$4));
+        final diagnostics = TrackingProcessDiagnostics();
+        final result = calculateRouteStats(missed, diagnostics: diagnostics);
+        final sorted = [...missed]..sort((a, b) => a.id.compareTo(b.id));
+        final duplicateIds =
+            sorted.length - sorted.map((update) => update.id).toSet().length;
+        var eventTimeCollisions = 0;
+        var measurementTimeCollisions = 0;
+        var measurementTimeRegressions = 0;
+        var incomparableMeasurementClocks = 0;
+        var idGaps = 0;
+        for (var i = 1; i < sorted.length; i++) {
+          final previous = sorted[i - 1];
+          final current = sorted[i];
+          if (current.time == previous.time) eventTimeCollisions++;
+          if (_resumeMeasurementClock(current) !=
+              _resumeMeasurementClock(previous)) {
+            incomparableMeasurementClocks++;
+          } else {
+            final currentMeasurementTime = _resumeMeasurementTimeNanos(current);
+            final previousMeasurementTime = _resumeMeasurementTimeNanos(
+              previous,
+            );
+            if (currentMeasurementTime < previousMeasurementTime) {
+              measurementTimeRegressions++;
+            } else if (currentMeasurementTime == previousMeasurementTime) {
+              measurementTimeCollisions++;
+            }
+          }
+          if (current.id > previous.id + 1) idGaps++;
+        }
+        final newRoutePointCount =
+            result.$1.length - state.recordedRoutePoints.length;
+        final acceptedGps = diagnostics.count('acceptedGpsFix');
+        add(
+          AddMissing(
+            result.$1,
+            result.$2,
+            result.$3,
+            result.$4,
+            position: result.$5,
+          ),
+        );
+        debugPrint(
+          '[GPS resume] pending=${pending.length}(${_resumeIdRange(pending)}), '
+          'dartCache=${cached.length}(${_resumeIdRange(cached)}), '
+          'merged=${missed.length}(${_resumeIdRange(sorted)}), '
+          'duplicateIds=$duplicateIds, idGapsIncludingNonGps=$idGaps, '
+          'eventTimeCollisions=$eventTimeCollisions, '
+          'measurementTimeCollisions=$measurementTimeCollisions, '
+          'measurementTimeRegressions=$measurementTimeRegressions, '
+          'incomparableMeasurementClocks=$incomparableMeasurementClocks, '
+          'acceptedGps=$acceptedGps, '
+          'notRecorded=${acceptedGps - newRoutePointCount}, '
+          'recordedTrackPoints=${diagnostics.count('recordedTrackPoint')}, '
+          'newRoutePoints=$newRoutePointCount, '
+          'diagnostics={${diagnostics.summary}}',
+        );
+        for (final sample in diagnostics.sampleLines) {
+          debugPrint(sample);
+        }
         await _gpsProvider.acknowledgePendingUpdates(lastId);
+      } else {
+        debugPrint('[GPS resume] pending=0, dartCache=0; no missed updates.');
       }
     } finally {
       // Auch bei einer Exception wieder Positionen annehmen, sonst friert die
       // Anzeige dauerhaft ein.
       updatesPending = false;
     }
+  }
+
+  String _resumeIdRange(List<FusionUpdate> updates) => updates.isEmpty
+      ? 'empty'
+      : '${updates.map((update) => update.id).reduce(math.min)}..'
+            '${updates.map((update) => update.id).reduce(math.max)}';
+
+  int _resumeMeasurementTimeNanos(FusionUpdate update) =>
+      update.gpsMeasurementElapsedNanos ??
+      (update.gpsMeasurementElapsedMs != null
+          ? update.gpsMeasurementElapsedMs! * 1000000
+          : (update.gpsMeasurementTimeMs ?? update.time) * 1000000);
+
+  String _resumeMeasurementClock(FusionUpdate update) {
+    if (update.gpsMeasurementElapsedNanos != null) return 'elapsedNanos';
+    if (update.gpsMeasurementElapsedMs != null) return 'elapsedMs';
+    if (update.gpsMeasurementTimeMs != null) return 'wallTimeMs';
+    return 'eventTimeMs';
   }
 
   @override
@@ -1059,6 +1267,7 @@ class MapBloc extends Bloc<MapEvent, MapNavigationState>
     _demDownloader?.dispose();
     await _tileProvider.dispose();
     state.mapModel?.dispose();
-    return super.close();
+    await super.close();
+    if (kDebugMode) _gpsElevationDiagnostics.dispose();
   }
 }

@@ -10,6 +10,7 @@ import 'package:be_on_top/ui/common/widgetfactory.dart';
 import 'package:be_on_top/ui/navigation/navigation.dart';
 import 'package:be_on_top/ui/main/startupPage.dart';
 import 'package:be_on_top/ui/map/commonMapControlFunctions.dart';
+import 'package:be_on_top/ui/map/mappage.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -18,13 +19,11 @@ import 'package:be_on_top/state/map/mapNavigationState.dart';
 class MainPage extends StatelessWidget {
   MainPage({super.key});
 
-  int screenIndex = 0;
   bool _exitDialogOpen = false;
 
   void handleScreenChanged(int selectedScreen, BuildContext context) {
     context.read<MainBloc>().add(PageNavigationEvent(selectedScreen));
     Navigator.pop(context);
-    screenIndex = selectedScreen;
   }
 
   void handleLogout(BuildContext context) {
@@ -43,14 +42,11 @@ class MainPage extends StatelessWidget {
       return Text("Statistik");
     } else if (screenIndex == 2) {
       return Text('Höhenprofil');
-    }
-    else if (screenIndex == 5) {
-      return Text('gespeicherte Routen');
-    }
-    else if (screenIndex == 7) {
+    } else if (screenIndex == 5) {
+      return Text('Routen');
+    } else if (screenIndex == 7) {
       return Text("Einstellungen");
-    }
-    else {
+    } else {
       return null;
     }
   }
@@ -67,19 +63,31 @@ class MainPage extends StatelessWidget {
               if (!didPop) _confirmExit(context);
             },
             child: Scaffold(
-              extendBodyBehindAppBar: true,
+              extendBodyBehindAppBar: state.index == MapPage.screenIndex,
               appBar: AppBar(
                 elevation: 0,
                 scrolledUnderElevation:
                     0, // Material 3: no tint when content scrolls under
                 surfaceTintColor: Colors.transparent,
-                title: getTitle(screenIndex), // icons only, no title
-                systemOverlayStyle: SystemUiOverlayStyle.dark,
-                backgroundColor: screenIndex==0?Colors.transparent:appbarColorBlau,
+                title: getTitle(state.index), // icons only, no title
+                titleTextStyle: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w500,
+                ),
+                systemOverlayStyle: SystemUiOverlayStyle.light,
+                backgroundColor: state.index == MapPage.screenIndex
+                    ? Colors.transparent
+                    : appbarColorBlau,
                 leading: Builder(
                   builder: (context) {
                     return IconButton(
-                      icon: const Icon(Icons.menu, color: Colors.black),
+                      icon: Icon(
+                        Icons.menu,
+                        color: state.index == MapPage.screenIndex
+                            ? Colors.black
+                            : Colors.white,
+                      ),
                       onPressed: () {
                         Scaffold.of(context).openDrawer();
                       },
@@ -88,7 +96,12 @@ class MainPage extends StatelessWidget {
                 ),
                 actions: [
                   IconButton(
-                    icon: const Icon(Icons.exit_to_app, color: Colors.black),
+                    icon: Icon(
+                      Icons.exit_to_app,
+                      color: state.index == MapPage.screenIndex
+                          ? Colors.black
+                          : Colors.white,
+                    ),
                     tooltip: 'Exit',
                     onPressed: () => _confirmExit(context),
                   ),
@@ -170,8 +183,9 @@ class MainPage extends StatelessWidget {
       if (routeAction == _ExitRouteAction.save) {
         final isAuthenticated = context.read<AuthBloc>().state.isAuthenticated;
         var routeName = '';
-        var saveOnline = isAuthenticated;
-        final saveRequest = await showDialog<(String, bool)>(
+        var saveOnline = isAuthenticated ? true : false;
+        var saveOffline = true;
+        final saveRequest = await showDialog<(String, bool, bool)>(
           context: context,
           barrierDismissible: false,
           builder: (dialogContext) => StatefulBuilder(
@@ -184,18 +198,41 @@ class MainPage extends StatelessWidget {
                     autofocus: true,
                     textInputAction: TextInputAction.done,
                     decoration: const InputDecoration(labelText: 'Name'),
-                    onChanged: (value) => routeName = value,
-                    onSubmitted: (value) =>
-                        Navigator.of(dialogContext).pop((value, saveOnline)),
+                    onChanged: (value) => setDialogState(() {
+                      routeName = value;
+                    }),
+                    onSubmitted: (value) {
+                      if (value.trim().isNotEmpty &&
+                          (saveOnline || saveOffline)) {
+                        Navigator.of(
+                          dialogContext,
+                        ).pop((value, saveOnline, saveOffline));
+                      }
+                    },
                   ),
-                  if (isAuthenticated)
-                    CheckboxListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Online speichern'),
-                      value: saveOnline,
-                      onChanged: (value) =>
-                          setDialogState(() => saveOnline = value ?? false),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Offline'),
+                    value: saveOffline,
+                    onChanged: (value) => setDialogState(() {
+                      saveOffline = value ?? false;
+                    }),
+                  ),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      isAuthenticated
+                          ? 'Online'
+                          : 'Online (Anmeldung erforderlich)',
                     ),
+                    value: saveOnline,
+                    enabled: isAuthenticated,
+                    onChanged: isAuthenticated
+                        ? (value) => setDialogState(() {
+                            saveOnline = value ?? false;
+                          })
+                        : null,
+                  ),
                 ],
               ),
               actions: [
@@ -204,8 +241,12 @@ class MainPage extends StatelessWidget {
                   child: const Text('Abbrechen'),
                 ),
                 FilledButton(
-                  onPressed: () =>
-                      Navigator.of(dialogContext).pop((routeName, saveOnline)),
+                  onPressed:
+                      routeName.trim().isNotEmpty && (saveOnline || saveOffline)
+                      ? () => Navigator.of(
+                          dialogContext,
+                        ).pop((routeName, saveOnline, saveOffline))
+                      : null,
                   child: const Text('Speichern'),
                 ),
               ],
@@ -215,7 +256,8 @@ class MainPage extends StatelessWidget {
 
         if (!context.mounted ||
             saveRequest == null ||
-            saveRequest.$1.trim().isEmpty) {
+            saveRequest.$1.trim().isEmpty ||
+            (!saveRequest.$2 && !saveRequest.$3)) {
           _exitDialogOpen = false;
           return;
         }
@@ -223,6 +265,7 @@ class MainPage extends StatelessWidget {
           context,
           saveRequest.$1.trim(),
           saveOnline: saveRequest.$2,
+          saveOffline: saveRequest.$3,
         );
         await routeChanged;
       } else {
@@ -272,7 +315,11 @@ class _AppBarDownloadIndicator extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return BlocSelector<MapBloc, MapNavigationState, ({bool running, bool pulseOn})>(
+    return BlocSelector<
+      MapBloc,
+      MapNavigationState,
+      ({bool running, bool pulseOn})
+    >(
       selector: (state) => (
         running: state.dlStatus == DownloadStatus.running,
         pulseOn: state.downloadPulseOn,
@@ -287,10 +334,8 @@ class _AppBarDownloadIndicator extends StatelessWidget {
           ),
           duration: const Duration(milliseconds: 450),
           curve: Curves.easeInOut,
-          builder: (context, scale, child) => Transform.scale(
-            scale: scale,
-            child: child,
-          ),
+          builder: (context, scale, child) =>
+              Transform.scale(scale: scale, child: child),
           child: Container(
             width: 32,
             height: 32,

@@ -14,7 +14,9 @@ class FusionUpdate {
   final double? originalGpsBearingRadians;
   final double? originalGpsAccuracyMeters;
   final double? originalGpsAltitudeMeters;
+  final int? gpsMeasurementTimeMs;
   final int? gpsMeasurementElapsedMs;
+  final int? gpsMeasurementElapsedNanos;
   final int? gpsReplayRunId;
   final bool hasRawGpsDistanceInputs;
   final int altitudeEpoch;
@@ -38,24 +40,33 @@ class FusionUpdate {
     double? originalGpsAccuracyMeters,
     double? originalGpsAltitudeMeters,
     bool useAltitudeAsRawFallback = true,
+    this.gpsMeasurementTimeMs,
     this.gpsMeasurementElapsedMs,
+    this.gpsMeasurementElapsedNanos,
     this.gpsReplayRunId,
     bool? hasRawGpsDistanceInputs,
     this.altitudeEpoch = 0,
     this.isMock = false,
     this.isGpsUpdate = false,
   }) : originalGpsLatitude = originalGpsLatitude ?? lat,
-        originalGpsLongitude = originalGpsLongitude ?? lon,
-        originalGpsSpeedMps = originalGpsSpeedMps ?? speedMps,
-        originalGpsBearingRadians = originalGpsBearingRadians ?? yawRadians,
-        originalGpsAccuracyMeters = originalGpsAccuracyMeters ?? horizontalAccuracyMeters,
-        hasRawGpsDistanceInputs = hasRawGpsDistanceInputs ??
-            (originalGpsLatitude != null && originalGpsLongitude != null &&
-                originalGpsSpeedMps != null && originalGpsSpeedMps.isFinite &&
-                originalGpsSpeedMps >= 0 && originalGpsAccuracyMeters != null &&
-                originalGpsAccuracyMeters.isFinite && originalGpsAccuracyMeters > 0),
-        originalGpsAltitudeMeters = originalGpsAltitudeMeters ??
-            (useAltitudeAsRawFallback && alt.isFinite ? alt : null);
+       originalGpsLongitude = originalGpsLongitude ?? lon,
+       originalGpsSpeedMps = originalGpsSpeedMps ?? speedMps,
+       originalGpsBearingRadians = originalGpsBearingRadians ?? yawRadians,
+       originalGpsAccuracyMeters =
+           originalGpsAccuracyMeters ?? horizontalAccuracyMeters,
+       hasRawGpsDistanceInputs =
+           hasRawGpsDistanceInputs ??
+           (originalGpsLatitude != null &&
+               originalGpsLongitude != null &&
+               originalGpsSpeedMps != null &&
+               originalGpsSpeedMps.isFinite &&
+               originalGpsSpeedMps >= 0 &&
+               originalGpsAccuracyMeters != null &&
+               originalGpsAccuracyMeters.isFinite &&
+               originalGpsAccuracyMeters > 0),
+       originalGpsAltitudeMeters =
+           originalGpsAltitudeMeters ??
+           (useAltitudeAsRawFallback && alt.isFinite ? alt : null);
 
   FusionUpdate copyWith({
     int? id,
@@ -81,18 +92,24 @@ class FusionUpdate {
       lon: lon ?? this.lon,
       speedMps: speedMps ?? this.speedMps,
       yawRadians: yawRadians ?? this.yawRadians,
-      horizontalAccuracyMeters: horizontalAccuracyMeters ?? this.horizontalAccuracyMeters,
+      horizontalAccuracyMeters:
+          horizontalAccuracyMeters ?? this.horizontalAccuracyMeters,
       alt: alt ?? this.alt,
       time: time ?? this.time,
       heading: heading ?? this.heading,
       originalGpsLatitude: originalGpsLatitude ?? this.originalGpsLatitude,
       originalGpsLongitude: originalGpsLongitude ?? this.originalGpsLongitude,
       originalGpsSpeedMps: originalGpsSpeedMps ?? this.originalGpsSpeedMps,
-      originalGpsBearingRadians: originalGpsBearingRadians ?? this.originalGpsBearingRadians,
-      originalGpsAccuracyMeters: originalGpsAccuracyMeters ?? this.originalGpsAccuracyMeters,
-      originalGpsAltitudeMeters: originalGpsAltitudeMeters ?? this.originalGpsAltitudeMeters,
+      originalGpsBearingRadians:
+          originalGpsBearingRadians ?? this.originalGpsBearingRadians,
+      originalGpsAccuracyMeters:
+          originalGpsAccuracyMeters ?? this.originalGpsAccuracyMeters,
+      originalGpsAltitudeMeters:
+          originalGpsAltitudeMeters ?? this.originalGpsAltitudeMeters,
       useAltitudeAsRawFallback: false,
+      gpsMeasurementTimeMs: gpsMeasurementTimeMs,
       gpsMeasurementElapsedMs: gpsMeasurementElapsedMs,
+      gpsMeasurementElapsedNanos: gpsMeasurementElapsedNanos,
       gpsReplayRunId: gpsReplayRunId,
       hasRawGpsDistanceInputs: hasRawGpsDistanceInputs,
       altitudeEpoch: altitudeEpoch,
@@ -115,11 +132,18 @@ class FusionUpdate {
       originalGpsLatitude: (map['originalGpsLatitude'] as num?)?.toDouble(),
       originalGpsLongitude: (map['originalGpsLongitude'] as num?)?.toDouble(),
       originalGpsSpeedMps: (map['originalGpsSpeedMps'] as num?)?.toDouble(),
-      originalGpsBearingRadians: (map['originalGpsBearingRadians'] as num?)?.toDouble(),
-      originalGpsAccuracyMeters: (map['originalGpsAccuracyMeters'] as num?)?.toDouble(),
-      originalGpsAltitudeMeters: (map['originalGpsAltitudeMeters'] as num?)?.toDouble(),
+      originalGpsBearingRadians: (map['originalGpsBearingRadians'] as num?)
+          ?.toDouble(),
+      originalGpsAccuracyMeters: (map['originalGpsAccuracyMeters'] as num?)
+          ?.toDouble(),
+      originalGpsAltitudeMeters: (map['originalGpsAltitudeMeters'] as num?)
+          ?.toDouble(),
       useAltitudeAsRawFallback: false,
-      gpsMeasurementElapsedMs: (map['gpsMeasurementElapsedMs'] as num?)?.toInt(),
+      gpsMeasurementTimeMs: (map['gpsMeasurementTimeMs'] as num?)?.toInt(),
+      gpsMeasurementElapsedMs: (map['gpsMeasurementElapsedMs'] as num?)
+          ?.toInt(),
+      gpsMeasurementElapsedNanos: (map['gpsMeasurementElapsedNanos'] as num?)
+          ?.toInt(),
       gpsReplayRunId: (map['gpsReplayRunId'] as num?)?.toInt(),
       altitudeEpoch: (map['altitudeEpoch'] as num?)?.toInt() ?? 0,
       isMock: map['isMock'] as bool? ?? false,

@@ -55,7 +55,16 @@ data class Fusion3DState(
 /** Ergebnis eines GPS-Updates, für Logging und Diagnose. */
 sealed class GpsResult {
     data class Applied(val mahalanobis: Double, val softGated: Boolean) : GpsResult()
-    data class Rejected(val mahalanobis: Double) : GpsResult()
+    data class Rejected(
+        val mahalanobis: Double,
+        val hardThreshold: Double,
+        val positionMahalanobis: Double,
+        val eastPositionResidualMeters: Double,
+        val northPositionResidualMeters: Double,
+        val velocityMahalanobis: Double?,
+        val eastVelocityResidualMps: Double?,
+        val northVelocityResidualMps: Double?
+    ) : GpsResult()
     /** Mehrere Fixes in Folge verworfen: Filter wurde auf den GPS-Fix zurückgesetzt. */
     object Reanchored : GpsResult()
     object Ignored : GpsResult()
@@ -91,7 +100,9 @@ class GPSImu3DFusionFilter(
     /** So viele verworfene Fixes in Folge führen zum Re-Anchor. */
     private val maxConsecutiveRejects: Int = 5,
     /** Schwache Prior-Annahme "vertikale Geschwindigkeit ≈ 0", bremst Drift der Höhe. */
-    private val verticalVelocityStdMps: Double = 1.0
+    private val verticalVelocityStdMps: Double = 1.0,
+    initialAltitudeTimestampNanos: Long? = null,
+    initialAltitudeAccuracyMeters: Double = activityModel.altitudeNoiseMeters
 ) {
     private companion object {
         const val N = 7
@@ -109,7 +120,6 @@ class GPSImu3DFusionFilter(
 
         // Mahalanobis-Schwellen (Wurzel der Chi²-Quantile 95 % / 99,9 %)
         const val SOFT_1D = 1.96
-        const val HARD_1D = 3.29
         const val SOFT_2D = 2.45
         const val HARD_2D = 3.72
         const val SOFT_4D = 3.08
@@ -123,6 +133,9 @@ class GPSImu3DFusionFilter(
         const val STANDSTILL_VELOCITY_STD_MPS = 0.5
         /** Vertikale Beschleunigung darunter gilt als Bias/Rauschen und wird auf 0 gesetzt, m/s². */
         const val ACCEL_UP_DEADBAND_MPS2 = 0.3
+        const val ALTITUDE_RECOVERY_FIXES = 3
+        const val ALTITUDE_RECOVERY_MAX_INTERVAL_S = 3.0
+        const val ALTITUDE_MAX_GRADE_ALLOWANCE_M = 20.0
 
         fun wrapToPi(angle: Double): Double {
             var a = angle % (2 * Math.PI)
@@ -189,18 +202,28 @@ class GPSImu3DFusionFilter(
     }
 
     private var model = activityModel
-    private val x = doubleArrayOf(0.0, 0.0, initialAltitude ?: 0.0, 0.0, 0.0, 0.0, initialYaw)
+    private val x = doubleArrayOf(0.0, 0.0, initialAltitude?.takeIf { it.isFinite() } ?: 0.0, 0.0, 0.0, 0.0, initialYaw)
     private val P = Array(N) { DoubleArray(N) }
-    private var hasAltitude = initialAltitude != null
-    private var lastAltitudeMeasurementNanos: Long? = null
-    private var lastAltitudeEastMeters: Double? = null
-    private var lastAltitudeNorthMeters: Double? = null
+    var hasAltitude = initialAltitude?.isFinite() == true
+        private set
+    var altitudeReanchored = false
+        private set
+    private data class AltitudeFix(
+        val meters: Double, val nanos: Long?, val east: Double?, val north: Double?
+    )
+    private var lastAltitudeFix = if (hasAltitude)
+        AltitudeFix(x[UP], initialAltitudeTimestampNanos, 0.0, 0.0) else null
+    private var latestAltitudeTimestampNanos = initialAltitudeTimestampNanos.takeIf { hasAltitude }
+    private var altitudeRecoveryCandidate: AltitudeFix? = null
+    private var altitudeRecoveryCount = 0
     private var consecutiveRejects = 0
 
     init {
         P[EAST][EAST] = 25.0
         P[NORTH][NORTH] = 25.0
-        P[UP][UP] = if (hasAltitude) model.altitudeNoiseMeters * model.altitudeNoiseMeters else 1e6
+        val altitudeStd = initialAltitudeAccuracyMeters.takeIf { it.isFinite() && it > 0 }
+            ?: model.altitudeNoiseMeters
+        P[UP][UP] = if (hasAltitude) altitudeStd * altitudeStd else 1e6
         P[V_EAST][V_EAST] = 4.0
         P[V_NORTH][V_NORTH] = 4.0
         P[V_UP][V_UP] = verticalVelocityStdMps * verticalVelocityStdMps
@@ -325,6 +348,7 @@ class GPSImu3DFusionFilter(
         verticalAccuracyMeters: Double = model.altitudeNoiseMeters,
         timestampNanos: Long = System.nanoTime()
     ): GpsResult {
+        altitudeReanchored = false
         if (!lat.isFinite() || !lon.isFinite() ||
             !horizontalAccuracyMeters.isFinite() || horizontalAccuracyMeters <= 0.0
         ) return GpsResult.Ignored
@@ -356,6 +380,22 @@ class GPSImu3DFusionFilter(
         val z = if (hasVelocity) doubleArrayOf(east, north, velEast, velNorth) else doubleArrayOf(east, north)
         val r = if (hasVelocity) doubleArrayOf(posVar, posVar, velVar, velVar) else doubleArrayOf(posVar, posVar)
         val y = DoubleArray(rows.size) { z[it] - x[rows[it]] }
+        val positionResidualEast = east - x[EAST]
+        val positionResidualNorth = north - x[NORTH]
+        val positionMahalanobis = mahalanobis(
+            intArrayOf(EAST, NORTH),
+            doubleArrayOf(positionResidualEast, positionResidualNorth),
+            doubleArrayOf(posVar, posVar)
+        )
+        val velocityResidualEast = if (hasVelocity) velEast - x[V_EAST] else null
+        val velocityResidualNorth = if (hasVelocity) velNorth - x[V_NORTH] else null
+        val velocityMahalanobis = if (hasVelocity) {
+            mahalanobis(
+                intArrayOf(V_EAST, V_NORTH),
+                doubleArrayOf(checkNotNull(velocityResidualEast), checkNotNull(velocityResidualNorth)),
+                doubleArrayOf(velVar, velVar)
+            )
+        } else null
 
         val hard = if (hasVelocity) HARD_4D else HARD_2D
         val soft = if (hasVelocity) SOFT_4D else SOFT_2D
@@ -365,9 +405,19 @@ class GPSImu3DFusionFilter(
             consecutiveRejects++
             if (consecutiveRejects >= maxConsecutiveRejects) {
                 reanchor(east, north, posVar, velEast, velNorth, if (hasVelocity) velVar else 4.0)
+                applyGpsAltitude(altitudeMeters, verticalAccuracyMeters, timestampNanos, east, north)
                 return GpsResult.Reanchored
             }
-            return GpsResult.Rejected(d)
+            return GpsResult.Rejected(
+                mahalanobis = d,
+                hardThreshold = hard,
+                positionMahalanobis = positionMahalanobis,
+                eastPositionResidualMeters = positionResidualEast,
+                northPositionResidualMeters = positionResidualNorth,
+                velocityMahalanobis = velocityMahalanobis,
+                eastVelocityResidualMps = velocityResidualEast,
+                northVelocityResidualMps = velocityResidualNorth
+            )
         }
         consecutiveRejects = 0
 
@@ -377,15 +427,7 @@ class GPSImu3DFusionFilter(
 
         if (speed != null && gpsBearingRad != null) correctYawWithBearing(gpsBearingRad, speed)
         applyVerticalVelocityPrior()
-        if (altitudeMeters != null) {
-            updateAltitude(
-                altitudeMeters,
-                verticalAccuracyMeters,
-                timestampNanos,
-                east,
-                north
-            )
-        }
+        applyGpsAltitude(altitudeMeters, verticalAccuracyMeters, timestampNanos, east, north)
 
         return GpsResult.Applied(d, softGated)
     }
@@ -408,12 +450,17 @@ class GPSImu3DFusionFilter(
 
     // ---- Höhe -------------------------------------------------------------
 
+    private fun applyGpsAltitude(altitude: Double?, accuracy: Double, nanos: Long, east: Double, north: Double) {
+        if (altitude == null) clearAltitudeRecovery()
+        else updateAltitude(altitude, accuracy, nanos, east, north)
+    }
+
     /**
      * Absolute Höhenmessung als eigenes 1-DOF-Update, unabhängig von der horizontalen Korrektur.
      * Taugt auch für andere Quellen, z. B. eine SRTM-Höhe (Rauschen 3 bis 5 m). Alle Quellen
      * müssen im selben Höhenbezug liegen (Meereshöhe oder Ellipsoid, nicht gemischt).
      *
-     * Höhenänderungen oberhalb der aktivitätsabhängigen Vertikalgeschwindigkeit werden verworfen.
+     * Einzelne Ausreißer werden verworfen; ein bestätigter Versatz setzt nur die Höhe neu.
      */
     fun updateAltitude(
         altitudeMeters: Double,
@@ -422,52 +469,83 @@ class GPSImu3DFusionFilter(
         eastMeters: Double? = null,
         northMeters: Double? = null
     ) {
-        if (!altitudeMeters.isFinite() || !noiseStdDevMeters.isFinite() || noiseStdDevMeters <= 0.0) return
+        altitudeReanchored = false
+        val latestNanos = latestAltitudeTimestampNanos
+        if (latestNanos != null && timestampNanos <= latestNanos) return
+        if (!altitudeMeters.isFinite() || !noiseStdDevMeters.isFinite() || noiseStdDevMeters <= 0.0) {
+            clearAltitudeRecovery()
+            return
+        }
         val variance = noiseStdDevMeters * noiseStdDevMeters
+        if (!variance.isFinite()) return
+        latestAltitudeTimestampNanos = timestampNanos
+        val fix = AltitudeFix(altitudeMeters, timestampNanos, eastMeters, northMeters)
 
         if (!hasAltitude) {
-            hasAltitude = true
-            x[UP] = altitudeMeters
-            resetVariable(UP, variance)
-            lastAltitudeMeasurementNanos = timestampNanos
-            lastAltitudeEastMeters = eastMeters
-            lastAltitudeNorthMeters = northMeters
+            resetAltitude(fix, variance)
             return
         }
 
-        val lastMeasurementNanos = lastAltitudeMeasurementNanos
-        val elapsedSeconds = if (
-            lastMeasurementNanos == null || timestampNanos <= lastMeasurementNanos
-        ) {
-            0.0
-        } else {
-            (timestampNanos - lastMeasurementNanos) / 1_000_000_000.0
-        }
+        val last = checkNotNull(lastAltitudeFix)
+        val elapsedSeconds = last.nanos?.let { (timestampNanos - it) / 1e9 } ?: 0.0
         val timeAllowance = model.maxVerticalSpeedMps * elapsedSeconds.coerceAtMost(10.0)
         val noiseAllowance = max(12.0, 3.0 * noiseStdDevMeters)
-        val horizontalDistance = if (
-            eastMeters != null && northMeters != null &&
-            lastAltitudeEastMeters != null && lastAltitudeNorthMeters != null
-        ) {
-            val eastDelta = eastMeters - lastAltitudeEastMeters!!
-            val northDelta = northMeters - lastAltitudeNorthMeters!!
-            sqrt(eastDelta * eastDelta + northDelta * northDelta)
-        } else {
-            0.0
+        val horizontalDistance = if (eastMeters != null && northMeters != null &&
+            last.east != null && last.north != null
+        ) kotlin.math.hypot(eastMeters - last.east, northMeters - last.north) else 0.0
+        val gradeAllowance = minOf(horizontalDistance * 2.0,
+            model.maxTravelSpeedMps * elapsedSeconds * 2.0, ALTITUDE_MAX_GRADE_ALLOWANCE_M)
+        val allowedChange = timeAllowance + gradeAllowance + noiseAllowance
+        if (abs(altitudeMeters - x[UP]) > allowedChange) {
+            recoverAltitude(fix, last, elapsedSeconds, noiseStdDevMeters, noiseAllowance, variance)
+            return
         }
-        val allowedChange = timeAllowance + horizontalDistance * 2.0 + noiseAllowance
-        if (abs(altitudeMeters - x[UP]) > allowedChange) return
+        clearAltitudeRecovery()
 
-        lastAltitudeMeasurementNanos = timestampNanos
-        lastAltitudeEastMeters = eastMeters
-        lastAltitudeNorthMeters = northMeters
         val rows = intArrayOf(UP)
         val y = doubleArrayOf(altitudeMeters - x[UP])
         val r = doubleArrayOf(variance)
         val d = mahalanobis(rows, y, r)
 
         if (d > SOFT_1D) inflate(r, d, SOFT_1D)
-        correct(rows, y, r)
+        if (correct(rows, y, r)) lastAltitudeFix = fix
+    }
+
+    private fun recoverAltitude(
+        fix: AltitudeFix, last: AltitudeFix, elapsedSeconds: Double,
+        noiseStdDevMeters: Double, noiseAllowance: Double, variance: Double
+    ) {
+        // Eine gekappte Lückendauer kann die Höhe dauerhaft an der alten Referenz festhalten.
+        val reachable = model.maxVerticalSpeedMps * elapsedSeconds + noiseAllowance
+        if (last.nanos == null || abs(fix.meters - last.meters) > reachable) {
+            clearAltitudeRecovery()
+            return
+        }
+        val candidate = altitudeRecoveryCandidate
+        val interval = if (candidate?.nanos != null) (checkNotNull(fix.nanos) - candidate.nanos) / 1e9 else 0.0
+        val consistent = candidate != null && interval > 0 && interval <= ALTITUDE_RECOVERY_MAX_INTERVAL_S &&
+            abs(fix.meters - candidate.meters) <= model.maxVerticalSpeedMps * interval + noiseStdDevMeters
+        altitudeRecoveryCount = if (consistent) altitudeRecoveryCount + 1 else 1
+        altitudeRecoveryCandidate = fix
+        if (altitudeRecoveryCount >= ALTITUDE_RECOVERY_FIXES) {
+            resetAltitude(fix, variance)
+            altitudeReanchored = true
+        }
+    }
+
+    private fun resetAltitude(fix: AltitudeFix, variance: Double) {
+        hasAltitude = true
+        x[UP] = fix.meters
+        x[V_UP] = 0.0
+        resetVariable(UP, variance)
+        resetVariable(V_UP, verticalVelocityStdMps * verticalVelocityStdMps)
+        lastAltitudeFix = fix
+        clearAltitudeRecovery()
+    }
+
+    private fun clearAltitudeRecovery() {
+        altitudeRecoveryCandidate = null
+        altitudeRecoveryCount = 0
     }
 
     private fun applyVerticalVelocityPrior() {

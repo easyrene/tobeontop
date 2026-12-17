@@ -1,7 +1,4 @@
-import 'dart:io';
-
 import 'package:be_on_top/businesslayer/businessRepository.dart';
-import 'package:be_on_top/businesslayer/routeLogic.dart';
 import 'package:be_on_top/domainlayer/routeResult.dart';
 import 'package:be_on_top/state/main/mainbloc.dart';
 import 'package:be_on_top/state/main/pageNavigationEvent.dart';
@@ -11,21 +8,18 @@ import 'package:be_on_top/state/route/routeBloc.dart';
 import 'package:be_on_top/state/route/routeEvent.dart';
 import 'package:be_on_top/state/route/routeState.dart';
 import 'package:be_on_top/ui/appAction.dart';
-import 'package:be_on_top/ui/map/flutterMapView.dart';
+import 'package:be_on_top/ui/common/widgetfactory.dart';
+import 'package:be_on_top/ui/routeList/routeSharePage.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:intl/intl.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:flutter_speed_dial/flutter_speed_dial.dart';
-import 'package:share_plus/share_plus.dart';
 
 class RouteListPage extends StatelessWidget {
-  RouteListPage({super.key});
+  const RouteListPage({super.key});
 
-  static const int screenIndex = 5;
+  static const int screenIndex = 4;
   static const String route = '/routeList';
-
-  final RouteLogic _routeLogic = RouteLogic();
 
   void _openRoute(RouteResult route, BuildContext context) {
     context.read<MapBloc>().add(LoadRouteResult(route));
@@ -114,22 +108,10 @@ class RouteListPage extends StatelessWidget {
     context.read<RouteBloc>().add(const GetAllRouteResults());
   }
 
-  Future<void> _exportRoute(RouteResult route, BuildContext context) async {
-    try {
-      final documentsDirectory = await getApplicationDocumentsDirectory();
-      final baseName = route.name.trim().isEmpty ? 'route' : route.name.trim();
-      final fileName = '${_routeLogic.safeFileName(baseName)}_${route.id}.gpx';
-      final file = File('${documentsDirectory.path}/$fileName');
-      await file.writeAsString(_routeLogic.createGpx(route));
-      await SharePlus.instance.share(
-        ShareParams(files: [XFile(file.path)], text: 'Exported report'),
-      );
-    } on Exception catch (error) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('GPX-Export fehlgeschlagen: $error')),
-      );
-    }
+  Widget _listStatus(RouteState state) {
+    return state.state == RouteStatus.listLoaded
+        ? Center(child: Text('Es sind noch keine Routen vorhanden.'))
+        : WidgetFactory.createLoadingWidget();
   }
 
   @override
@@ -175,7 +157,7 @@ class RouteListPage extends StatelessWidget {
               children: [
                 SpeedDialChild(
                   child: const Icon(Icons.file_upload_outlined),
-                  label: 'Importieren',
+                  label: 'Datei importieren',
                   onTap: () =>
                       context.read<RouteBloc>().add(const ImportRoute()),
                 ),
@@ -205,7 +187,7 @@ class RouteListPage extends StatelessWidget {
                   ),
                 Expanded(
                   child: state.resultList.isEmpty
-                      ? const Center(child: Text('Keine gespeicherten Routen'))
+                      ? Center(child: _listStatus(state))
                       : ListView.separated(
                           padding: const EdgeInsets.all(12),
                           itemCount: state.resultList.length,
@@ -254,10 +236,23 @@ class RouteListPage extends StatelessWidget {
                               },
                               child: Card(
                                 child: ListTile(
-                                  leading: Icon(
-                                    route.isOnline
-                                        ? Icons.cloud_done_outlined
-                                        : Icons.route,
+                                  leading: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      if (route.id != 0)
+                                        const Icon(
+                                          Icons.save_outlined,
+                                          size: 20,
+                                        ),
+                                      if (route.isOnline)
+                                        const Icon(
+                                          Icons.cloud_done_outlined,
+                                          size: 20,
+                                        ),
+                                      if (route.id == 0 && !route.isOnline)
+                                        const Icon(Icons.route),
+                                    ],
                                   ),
                                   title: Text(
                                     route.name.isEmpty
@@ -278,7 +273,12 @@ class RouteListPage extends StatelessWidget {
                                         _requestDeleteRoute(route, context);
                                       }
                                       if (action == AppAction.export) {
-                                        _exportRoute(route, context);
+                                        Navigator.of(context).push(
+                                          MaterialPageRoute<void>(
+                                            builder: (_) =>
+                                                RouteSharePage(route: route),
+                                          ),
+                                        );
                                       }
                                     },
                                     itemBuilder: (_) => const [
@@ -286,10 +286,10 @@ class RouteListPage extends StatelessWidget {
                                         value: AppAction.open,
                                         child: Text('Öffnen'),
                                       ),
-                                      PopupMenuItem(
+                                      /*PopupMenuItem(
                                         value: AppAction.edit,
                                         child: Text('Bearbeiten'),
-                                      ),
+                                      ),*/
                                       PopupMenuItem(
                                         value: AppAction.delete,
                                         child: Text('Löschen'),

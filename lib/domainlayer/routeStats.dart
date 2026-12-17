@@ -7,6 +7,8 @@ class RouteStats extends Equatable {
   final double totalDescent;
   final double highestPoint;
   final double lowestPoint;
+  final bool hasElevation;
+  final bool elevationLoopClosed;
   final double precision;
   final double speed;
   final double maxSpeed;
@@ -21,6 +23,8 @@ class RouteStats extends Equatable {
     this.totalDescent = 0,
     this.highestPoint = 0,
     this.lowestPoint = 0,
+    this.hasElevation = false,
+    this.elevationLoopClosed = false,
     this.precision = 0,
     this.speed = 0,
     this.maxSpeed = 0,
@@ -30,12 +34,50 @@ class RouteStats extends Equatable {
     this.trackingPoints = const [],
   });
 
+  Map<String, Object> toJson() => {
+    'totalDistance': _finite(totalDistance),
+    'totalAscent': _finite(totalAscent),
+    'totalDescent': _finite(totalDescent),
+    'highestPoint': _finite(highestPoint),
+    'lowestPoint': _finite(lowestPoint),
+    'hasElevation': hasElevation,
+    'elevationLoopClosed': elevationLoopClosed,
+    'precision': _finite(precision),
+    'speed': _finite(speed),
+    'maxSpeed': _finite(maxSpeed),
+    'minSpeed': _finite(minSpeed),
+    'avgSpeed': _finite(avgSpeed),
+    'pace': _finite(pace),
+  };
+
+  factory RouteStats.fromJson(Map<String, dynamic> json) => RouteStats(
+    totalDistance: _number(json['totalDistance']),
+    totalAscent: _number(json['totalAscent']),
+    totalDescent: _number(json['totalDescent']),
+    highestPoint: _number(json['highestPoint']),
+    lowestPoint: _number(json['lowestPoint']),
+    hasElevation: json['hasElevation'] as bool? ?? false,
+    elevationLoopClosed: json['elevationLoopClosed'] as bool? ?? false,
+    precision: _number(json['precision']),
+    speed: _number(json['speed']),
+    maxSpeed: _number(json['maxSpeed']),
+    minSpeed: _number(json['minSpeed']),
+    avgSpeed: _number(json['avgSpeed']),
+    pace: _number(json['pace']),
+  );
+
+  static double _number(Object? value) =>
+      value is num && value.isFinite ? value.toDouble() : 0;
+  static double _finite(double value) => value.isFinite ? value : 0;
+
   RouteStats copyWith({
     double? totalDistance,
     double? totalAscent,
     double? totalDescent,
     double? highestPoint,
     double? lowestPoint,
+    bool? hasElevation,
+    bool? elevationLoopClosed,
     double? precision,
     double? speed,
     double? maxSpeed,
@@ -50,6 +92,8 @@ class RouteStats extends Equatable {
       totalDescent: totalDescent ?? this.totalDescent,
       highestPoint: highestPoint ?? this.highestPoint,
       lowestPoint: lowestPoint ?? this.lowestPoint,
+      hasElevation: hasElevation ?? this.hasElevation,
+      elevationLoopClosed: elevationLoopClosed ?? this.elevationLoopClosed,
       precision: precision ?? this.precision,
       speed: speed ?? this.speed,
       maxSpeed: maxSpeed ?? this.maxSpeed,
@@ -62,9 +106,19 @@ class RouteStats extends Equatable {
 
   @override
   List<Object?> get props => [
-    totalDistance, totalAscent, totalDescent,
-    highestPoint, lowestPoint, precision,
-    speed, maxSpeed, minSpeed, avgSpeed, pace,
+    totalDistance,
+    totalAscent,
+    totalDescent,
+    highestPoint,
+    lowestPoint,
+    hasElevation,
+    elevationLoopClosed,
+    precision,
+    speed,
+    maxSpeed,
+    minSpeed,
+    avgSpeed,
+    pace,
     trackingPoints,
   ];
 }

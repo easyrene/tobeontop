@@ -16,6 +16,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.TriggerEvent
+import android.hardware.TriggerEventListener
 import android.location.Location
 import android.os.Build
 import android.os.Handler
@@ -23,7 +25,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.FusedLocationProviderClient
@@ -59,15 +60,18 @@ import kotlin.math.sqrt
  * - Optional: [referenceTrail] aktiviert weiches Snapping der Kartendarstellung
  *   (beeinflusst den Filter nicht).
  * - Debug: [startMock] spielt GPX-Punkte durch denselben GPS-Pfad wie echtes GPS.
+ *
+ * Zeitstempel: Alle Updates tragen Wandzeit = Offset + elapsedRealtime (eine monotone Uhr).
+ * GPS-Updates stehen auf der Messzeit des Fixes, alle anderen auf "jetzt". Nach vorn
+ * geklammert wird nur, damit die Folge nie rückwärts läuft (siehe [publishUpdate]).
  */
-@RequiresApi(Build.VERSION_CODES.CUPCAKE)
 class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
 
     companion object {
         private const val TAG = "GPSFusion"
         private const val CHANNEL_ID = "gps_fusion_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val MAX_PENDING = 20_000
+        private const val MAX_PENDING = 36_000 // 10 h bei einem GPS-Fix pro Sekunde
         private const val NOTIFY_INTERVAL_MS = 1000L
         private const val HEADING_PUBLISH_INTERVAL_NS = 100_000_000L
         private val HEADING_PUBLISH_MIN_DELTA_RAD = Math.toRadians(1.0)
@@ -127,10 +131,14 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             originalGpsBearingRadians: Double?,
             originalGpsAccuracyMeters: Float?,
             originalGpsAltitudeMeters: Double?,
+            gpsMeasurementTimeMs: Long?,
             gpsMeasurementElapsedMs: Long?,
+            gpsMeasurementElapsedNanos: Long?,
             gpsReplayRunId: Long?,
             isGpsUpdate: Boolean,
             altitudeEpoch: Int,
+            inMotion: Boolean,
+            steps: Int,
             isMock: Boolean
         )
 
@@ -138,7 +146,8 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
         fun onSnappedPositionUpdate(lat: Double, lon: Double) {}
     }
 
-    private val isDebuggable: Boolean get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    private val isDebuggable: Boolean
+        get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     private lateinit var fusedLocationClient: FusedLocationProviderClient
     private lateinit var sensorManager: SensorManager
     private lateinit var movementDetector: MovementDetector
@@ -147,8 +156,8 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
     private var linearAccelerometer: Sensor? = null
     private var gyroscope: Sensor? = null
     private var rotationVectorSensor: Sensor? = null
-    private var gravitySensor: Sensor? = null
     private var motionSensor: Sensor? = null
+    private var stationarySensor: Sensor? = null
     private var stepSensor: Sensor? = null
 
     private var fusionFilter: GPSImu3DFusionFilter? = null
@@ -186,10 +195,31 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
     private var lastHeadingPublishNs = 0L
 
     // Sensors
-    private var steps = 0L
+    private var steps = 0
     private var inMotion = false
 
+    // Trigger-Sensoren lösen nur einmal aus und müssen danach neu angefordert werden.
+    // Motion und Stationary wechseln sich ab und halten so [inMotion] aktuell.
+    private val motionTrigger: TriggerEventListener = object : TriggerEventListener() {
+        override fun onTrigger(event: TriggerEvent) {
+            inMotion = true
+            armTrigger(stationarySensor, stationaryTrigger)
+        }
+    }
+    private val stationaryTrigger: TriggerEventListener = object : TriggerEventListener() {
+        override fun onTrigger(event: TriggerEvent) {
+            inMotion = false
+            armTrigger(motionSensor, motionTrigger)
+        }
+    }
+
+    private fun armTrigger(sensor: Sensor?, trigger: TriggerEventListener) {
+        sensor?.let { sensorManager.requestTriggerSensor(trigger, it) }
+    }
+
     // Ausgabe
+    /** Offset Wandzeit <-> elapsedRealtime, pro Sitzung einmal bestimmt. */
+    private var wallOffsetMs = 0L
     private var lastPublishedTimeMs = 0L
     private var lastNotifyMs = 0L
 
@@ -198,8 +228,6 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
     @Volatile private var mockRunning = false
     private var mockRunId = 0L
     private var mockOnDone: (() -> Unit)? = null
-
-    // ---- Lebenszyklus -----------------------------------------------------
 
     override fun onCreate() {
         super.onCreate()
@@ -210,8 +238,8 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
         gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         // Lagekompensierte Ausrichtung (nutzt intern Gyro, Accel und Magnetometer)
         rotationVectorSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        gravitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
         motionSensor = sensorManager.getDefaultSensor(Sensor.TYPE_MOTION_DETECT)
+        stationarySensor = sensorManager.getDefaultSensor(Sensor.TYPE_STATIONARY_DETECT) // API 24+
         stepSensor = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
 
         createNotificationChannel()
@@ -236,7 +264,6 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
         )
     }
 
-    @SuppressLint("MissingPermission")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         finishMock(restoreRealSources = false)
         pauseRealSources()
@@ -248,10 +275,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             ?: activityModel
 
         startForegroundWithNotification()
-        if (intent?.getBooleanExtra("mockOnly", false) != true) {
-            registerSensors()
-            startLocationUpdates()
-        }
+        if (intent?.getBooleanExtra("mockOnly", false) != true) resumeRealSources()
         return START_STICKY
     }
 
@@ -283,17 +307,21 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
         lastPublishedHeadingRad = Double.NaN
         lastHeadingPublishNs = 0L
         lastPublishedTimeMs = 0L
+        //wallOffsetMs = System.currentTimeMillis() - SystemClock.elapsedRealtime()
         movementDetector.reset()
+        steps = 0
     }
 
     private fun pauseRealSources() {
         sensorManager.unregisterListener(this)
+        // unregisterListener erfasst Trigger-Sensoren nicht, sie müssen einzeln abbestellt werden
+        motionSensor?.let { sensorManager.cancelTriggerSensor(motionTrigger, it) }
+        stationarySensor?.let { sensorManager.cancelTriggerSensor(stationaryTrigger, it) }
         locationCallback?.let { fusedLocationClient.removeLocationUpdates(it) }
         locationCallback = null
         locationUpdatesActive = false
     }
 
-    @SuppressLint("MissingPermission")
     private fun resumeRealSources() {
         registerSensors()
         startLocationUpdates()
@@ -340,24 +368,19 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
     // ---- IMU --------------------------------------------------------------
 
     private fun registerSensors() {
-        linearAccelerometer?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+        fun register(sensor: Sensor?, delay: Int) {
+            sensor?.let { sensorManager.registerListener(this, it, delay) }
         }
-        gyroscope?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        register(linearAccelerometer, SensorManager.SENSOR_DELAY_NORMAL)
+        register(gyroscope, SensorManager.SENSOR_DELAY_GAME)
+        register(rotationVectorSensor, SensorManager.SENSOR_DELAY_GAME)
+        // Schritte zählen nur beim Gehen und Laufen, bei anderen Profilen spart es Akku.
+        if (activityModel == ActivityModel.HIKING || activityModel == ActivityModel.RUNNING) {
+            register(stepSensor, SensorManager.SENSOR_DELAY_NORMAL)
         }
-        rotationVectorSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
-        stepSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
-        }
-        motionSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
-        }
-        /*gravitySensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
-        }*/
+        // Start im Zustand "steht": Motion löst nach anhaltender Bewegung aus.
+        inMotion = false
+        armTrigger(motionSensor, motionTrigger)
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -366,12 +389,15 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             Sensor.TYPE_GYROSCOPE -> onGyroscope(event)
             Sensor.TYPE_LINEAR_ACCELERATION -> onLinearAcceleration(event, filter)
             Sensor.TYPE_ROTATION_VECTOR -> onRotationVector(event, filter)
-            Sensor.TYPE_MOTION_DETECT -> onMotionDetected(event)
             Sensor.TYPE_STEP_DETECTOR -> onStepDetected(event)
         }
     }
 
     override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {}
+
+    private fun onStepDetected(event: SensorEvent) {
+        steps++
+    }
 
     private fun onGyroscope(event: SensorEvent) {
         val gx = event.values[0]
@@ -388,24 +414,20 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
         // (Körperdrehung beim Gehen) zählt bewusst nicht.
         val norm2 = gx * gx + gy * gy + gz * gz
         val tiltRate = if (hasOrientation) sqrt(max(norm2 - up * up, 0f)) else sqrt(norm2)
-        if (tiltRate > activityModel.tiltRateThresholdRadS.toFloat()) lastTiltTimestampNs = event.timestamp
+        if (tiltRate > activityModel.tiltRateThresholdRadS.toFloat()) {
+            lastTiltTimestampNs = event.timestamp
+        }
 
         stationaryDetector.addRotationVectorSample(gx, gy, gz, event.timestamp)
-    }
-
-    private fun onMotionDetected(event: SensorEvent) {
-
-    }
-
-    private fun onStepDetected(event: SensorEvent) {
-
     }
 
     private fun onLinearAcceleration(event: SensorEvent, filter: GPSImu3DFusionFilter) {
         val ax = event.values[0].toDouble()
         val ay = event.values[1].toDouble()
         val az = event.values[2].toDouble()
-        stationaryDetector.addAccelSample(event.values[0], event.values[1], event.values[2], event.timestamp)
+        stationaryDetector.addAccelSample(
+            event.values[0], event.values[1], event.values[2], event.timestamp
+        )
 
         val previousNs = lastImuTimestampNs
         lastImuTimestampNs = event.timestamp
@@ -431,20 +453,19 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             val northMag = r[3] * ax + r[4] * ay + r[5] * az
             val cd = cos(declinationRad)
             val sd = sin(declinationRad)
-            val verticalTrusted =
-                (event.timestamp - lastTiltTimestampNs) > VERTICAL_TRUST_DELAY_NS
             filter.predict(
                 accelEast = eastMag * cd + northMag * sd,
                 accelNorth = northMag * cd - eastMag * sd,
                 accelUp = r[6] * ax + r[7] * ay + r[8] * az,
                 yawRate = latestYawRate, dt = dt,
-                verticalAccelTrusted = verticalTrusted
+                verticalAccelTrusted =
+                    (event.timestamp - lastTiltTimestampNs) > VERTICAL_TRUST_DELAY_NS
             )
         }
         // Verhindert Drift durch Accel-Rauschen/-Bias im Stillstand
         if (stationary) filter.applyZeroVelocityUpdate()
 
-        publishUpdate(filter, headingRad = visualHeadingRad(filter))
+        publishState(filter)
     }
 
     private fun onRotationVector(event: SensorEvent, filter: GPSImu3DFusionFilter) {
@@ -478,24 +499,26 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
 
     @SuppressLint("MissingPermission")
     private fun startLocationUpdates() {
+        if (!hasLocationPermission()) {
+            stopSelf()
+            return
+        }
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
             .setMinUpdateIntervalMillis(1000L)
             .build()
         val callback = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
-                result.lastLocation?.let { processLocation(it) }
+                // locations ist nie leer; lastLocation wäre nur dessen letztes Element.
+                result.locations.sortedBy { it.elapsedRealtimeNanos }.forEach(::processLocation)
             }
         }
         locationRequest = request
         locationCallback = callback
-
-        if (!hasLocationPermission()) {
-            stopSelf() // Berechtigung fehlt oder wurde entzogen
-            return
-        }
         fusedLocationClient.requestLocationUpdates(request, callback, Looper.getMainLooper())
         locationUpdatesActive = true
     }
+
+    private val Location.speedOrNull: Float? get() = if (hasSpeed()) speed else null
 
     /**
      * Höhe des Fixes im Bezug dieser Sitzung ([useMslAltitude]). Null, wenn der Fix sie im
@@ -520,87 +543,43 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
 
     /** Gemeinsamer Pfad für echte GPS-Fixes und den Mock. */
     private fun processLocation(location: Location) {
-        val existing = fusionFilter
+        val filter = fusionFilter
+        val speed = location.speedOrNull
         if (!location.accuracy.isFinite() ||
             location.accuracy > MAX_GPS_ACCURACY_METERS ||
-            (location.hasSpeed() &&
-                (!location.speed.isFinite() ||
-                    location.speed > trackingModel.maxTravelSpeedMps))
+            (speed != null && (!speed.isFinite() || speed > trackingModel.maxTravelSpeedMps))
         ) {
-            recoveryCandidate = null
-            logRejectedGps("poor accuracy/speed", location)
-            existing?.let {
-                publishUpdate(
-                    it,
-                    headingRad = visualHeadingRad(it),
-                    timestampMs = location.time
-                )
-            }
+            reject(filter, "poor accuracy/speed", location)
             return
         }
 
-        if (existing == null) {
-            val filter = createFilter(location)
-            fusionFilter = filter
-            lastFix = Location(location)
-            latestGpsSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else 0.0
-            publishUpdate(
-                filter,
-                headingRad = visualHeadingRad(filter),
-                isGpsUpdate = true,
-                timestampMs = location.time
-            )
+        // Der erste Fix legt Ursprung und Höhenbezug fest, kein Gating.
+        if (filter == null) {
+            createFilter(location).also { fusionFilter = it; acceptFix(it, location) }
             return
         }
 
-        val filter = existing
-        val acceptedFix = lastFix
-        if (acceptedFix != null && location.elapsedRealtimeNanos <= acceptedFix.elapsedRealtimeNanos) {
-            logRejectedGps("non-increasing GPS measurement time", location)
-            return
-        }
-
-        if (acceptedFix != null && !isPlausibleGpsMovement(acceptedFix, location)) {
-            recoveryCandidate = null
-            logRejectedGps("impossible displacement from last accepted fix", location)
-            publishUpdate(filter, headingRad = visualHeadingRad(filter), timestampMs = location.time)
-            return
-        }
-
-        val gpsGapNs = acceptedFix?.let {
-            location.elapsedRealtimeNanos - it.elapsedRealtimeNanos
-        } ?: 0L
-        if (acceptedFix != null &&
-            (gpsGapNs > GPS_RECOVERY_GAP_NS || recoveryCandidate != null)
-        ) {
-            val candidate = recoveryCandidate
-            if (candidate == null) {
-                recoveryCandidate = Location(location)
-                publishUpdate(
-                    filter,
-                    headingRad = visualHeadingRad(filter),
-                    timestampMs = location.time
-                )
+        lastFix?.let { accepted ->
+            if (location.elapsedRealtimeNanos <= accepted.elapsedRealtimeNanos) {
+                logRejectedGps("non-increasing GPS measurement time", location)
                 return
             }
-            if (!isPlausibleGpsMovement(candidate, location)) {
-                recoveryCandidate = Location(location)
-                publishUpdate(
-                    filter,
-                    headingRad = visualHeadingRad(filter),
-                    timestampMs = location.time
-                )
+            if (!isPlausibleGpsMovement(accepted, location)) {
+                reject(filter, "impossible displacement from last accepted fix", location)
                 return
             }
-            recoveryCandidate = null
+            if (!recoveryConfirmed(accepted, location)) {
+                publishState(filter)
+                return
+            }
         }
 
-        // Only accepted GPS fixes may replace the raw-GPS reference or be exported as GPS.
+        // Nur akzeptierte Fixes dürfen die GPS-Referenz ersetzen oder als GPS exportiert werden.
         val result = filter.updateGps(
             lat = location.latitude,
             lon = location.longitude,
             altitudeMeters = altitudeOf(location),
-            gpsSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else null,
+            gpsSpeedMps = speed?.toDouble(),
             gpsBearingRad = if (location.hasBearing())
                 Math.toRadians(location.bearing.toDouble()) else null,
             horizontalAccuracyMeters = location.accuracy.toDouble(),
@@ -608,37 +587,72 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             timestampNanos = location.elapsedRealtimeNanos
         )
         if (result !is GpsResult.Applied && result !is GpsResult.Reanchored) {
-            logRejectedGps(result.toString(), location)
-            publishUpdate(filter, headingRad = visualHeadingRad(filter), timestampMs = location.time)
+            val reason = when (result) {
+                is GpsResult.Rejected -> buildString {
+                    append(
+                        "mahalanobis(combined=${result.mahalanobis}, " +
+                            "hard=${result.hardThreshold}, "
+                    )
+                    append(
+                        "position=${result.positionMahalanobis}, " +
+                            "positionResidualEast=${result.eastPositionResidualMeters}m, " +
+                            "positionResidualNorth=${result.northPositionResidualMeters}m"
+                    )
+                    result.velocityMahalanobis?.let {
+                        append(
+                            ", velocity=$it, " +
+                                "velocityResidualEast=${result.eastVelocityResidualMps}m/s, " +
+                                "velocityResidualNorth=${result.northVelocityResidualMps}m/s"
+                        )
+                    }
+                    append(')')
+                }
+                else -> result.toString()
+            }
+            reject(filter, reason, location)
             return
         }
-
         if (filter.altitudeReanchored) altitudeEpoch++
-        lastFix = Location(location)
-        latestGpsSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else 0.0
-        publishUpdate(
-            filter,
-            headingRad = visualHeadingRad(filter),
-            isGpsUpdate = true,
-            timestampMs = location.time
-        )
+        acceptFix(filter, location)
+    }
+
+    /**
+     * Nach einer GPS-Lücke (oder bei offenem Kandidaten) müssen zwei plausible Fixes
+     * hintereinander kommen, bevor wieder ein Fix akzeptiert wird.
+     */
+    private fun recoveryConfirmed(accepted: Location, location: Location): Boolean {
+        val gapNs = location.elapsedRealtimeNanos - accepted.elapsedRealtimeNanos
+        val candidate = recoveryCandidate
+        if (gapNs <= GPS_RECOVERY_GAP_NS && candidate == null) return true
+        recoveryCandidate = Location(location)
+        if (candidate == null || !isPlausibleGpsMovement(candidate, location)) return false
+        recoveryCandidate = null
+        return true
+    }
+
+    private fun acceptFix(filter: GPSImu3DFusionFilter, location: Location) {
+        val fix = Location(location)
+        lastFix = fix
+        latestGpsSpeedMps = fix.speedOrNull?.toDouble() ?: 0.0
+        publishUpdate(filter, visualHeadingRad(filter), gpsFix = fix)
+    }
+
+    /** Abgelehnter Fix: Zustand trotzdem als Nicht-GPS-Update weitergeben, ohne Fix-Zeit. */
+    private fun reject(filter: GPSImu3DFusionFilter?, reason: String, location: Location) {
+        recoveryCandidate = null
+        logRejectedGps(reason, location)
+        filter?.let(::publishState)
     }
 
     private fun isPlausibleGpsMovement(previous: Location, current: Location): Boolean {
-        val elapsedSeconds = if (
-            current.elapsedRealtimeNanos > previous.elapsedRealtimeNanos
-        ) {
-            (current.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1_000_000_000.0
-        } else {
-            max(0.0, (current.time - previous.time) / 1000.0)
-        }
+        val elapsedSeconds =
+            max(0L, current.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1e9
         val accuracyAllowance = minOf(
             previous.accuracy.toDouble() + current.accuracy.toDouble(),
             MAX_GPS_ACCURACY_ALLOWANCE_METERS
         )
-        val maxDistance =
-            trackingModel.maxTravelSpeedMps * elapsedSeconds + accuracyAllowance
-        return previous.distanceTo(current).toDouble() <= maxDistance
+        return previous.distanceTo(current) <=
+                trackingModel.maxTravelSpeedMps * elapsedSeconds + accuracyAllowance
     }
 
     private fun logRejectedGps(reason: String, location: Location) {
@@ -646,7 +660,8 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             Log.d(
                 TAG,
                 "GPS fix rejected ($reason): accuracy=${location.accuracy}m " +
-                    "speed=${if (location.hasSpeed()) location.speed else "n/a"}m/s"
+                        "speed=${location.speedOrNull ?: "n/a"}m/s " +
+                        "bearing=${if (location.hasBearing()) location.bearing else "n/a"}"
             )
         }
     }
@@ -657,10 +672,8 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
         return ageNs in 0..STATIONARY_GPS_CONFIRMATION_AGE_NS
     }
 
-    /** Erster Fix legt den Ursprung der lokalen Tangentialebene und den Höhenbezug fest, kein Gating. */
     private fun createFilter(first: Location): GPSImu3DFusionFilter {
         useMslAltitude = Build.VERSION.SDK_INT >= 34 && first.hasMslAltitude()
-        val altitude = altitudeOf(first)
         declinationRad = Math.toRadians(
             GeomagneticField(
                 first.latitude.toFloat(),
@@ -672,7 +685,7 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
         return GPSImu3DFusionFilter(
             originLat = first.latitude,
             originLon = first.longitude,
-            initialAltitude = altitude,
+            initialAltitude = altitudeOf(first),
             activityModel = trackingModel,
             initialAltitudeTimestampNanos = first.elapsedRealtimeNanos,
             initialAltitudeAccuracyMeters = verticalAccuracyOf(first)
@@ -702,32 +715,39 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
 
     // ---- Ausgabe ----------------------------------------------------------
 
-    private fun publishUpdate(
-        filter: GPSImu3DFusionFilter,
-        headingRad: Double,
-        isGpsUpdate: Boolean = false,
-        timestampMs: Long = System.currentTimeMillis()
+    private fun publishState(filter: GPSImu3DFusionFilter) =
+        publishUpdate(filter, headingRad = visualHeadingRad(filter))
+
+    /** [gpsFix] gesetzt = GPS-Update (nur akzeptierte Fixes). */
+    private fun publishUpdate(filter: GPSImu3DFusionFilter, headingRad: Double,
+        gpsFix: Location? = null
     ) {
         val (lat, lon) = filter.currentLatLon()
-        val fix = lastFix.takeIf { isGpsUpdate }
 
-        // Zeitstempel nie rückwärts: GPS-Fixes sind etwas älter als der letzte IMU-Update,
-        // Dart würde sonst die Dauer zurücksetzen.
-        val ts = maxOf(timestampMs, lastPublishedTimeMs)
+        // GPS-Updates: Messzeit des Fixes. Alle anderen: jetzt. Beides auf derselben Uhr
+        // (elapsedRealtime), die weder springt noch mit der Systemzeit wandert. Das max()
+        // hält die Folge monoton: Ein Fix kommt meist 0,1 bis 1 s nach seiner Messung und wäre
+        // sonst älter als das letzte IMU-Update, Dart würde ihn verwerfen oder die Dauer
+        // zurücksetzen. Die echte Messzeit steckt in gpsMeasurement*.
+        val elapsedNs = gpsFix?.elapsedRealtimeNanos ?: SystemClock.elapsedRealtimeNanos()
+        val ts = max(wallOffsetMs + elapsedNs / 1_000_000L, lastPublishedTimeMs)
         lastPublishedTimeMs = ts
 
         val headingDeg =
             ((Math.toDegrees(headingRad.takeIf { it.isFinite() } ?: 0.0) % 360.0) + 360.0) % 360.0
         val id = synchronized(lock) { ++nextFusionUpdateId }
 
-        val gpsLat = fix?.latitude
-        val gpsLon = fix?.longitude
-        val gpsSpeed = fix?.takeIf { it.hasSpeed() }?.speed
-        val gpsBearing = fix?.takeIf { it.hasBearing() }?.let { Math.toRadians(it.bearing.toDouble()) }
-        val gpsAccuracy = fix?.accuracy
-        val gpsAltitude = fix?.let { altitudeOf(it) }
-        // Nur der Versuch liest die echte monotone Messzeit, nicht den geglätteten Event-Zeitstempel.
-        val gpsMeasurementElapsedMs = if (isDebuggable) fix?.elapsedRealtimeNanos?.div(1_000_000L) else null
+        val isGpsUpdate = gpsFix != null
+        val gpsLat = gpsFix?.latitude
+        val gpsLon = gpsFix?.longitude
+        val gpsSpeed = gpsFix?.speedOrNull
+        val gpsBearing = gpsFix?.takeIf { it.hasBearing() }?.let { Math.toRadians(it.bearing.toDouble()) }
+        val gpsAccuracy = gpsFix?.accuracy
+        val gpsAltitude = gpsFix?.let { altitudeOf(it) }
+        val gpsMeasurementTimeMs = gpsFix?.time
+        val gpsMeasurementElapsedNanos = gpsFix?.elapsedRealtimeNanos
+        val gpsMeasurementElapsedMs =
+            if (isDebuggable) gpsMeasurementElapsedNanos?.div(1_000_000L) else null
         val gpsReplayRunId = mockRunId.takeIf { mockRunning }
         val accuracy = filter.horizontalAccuracyMeters.toFloat()
         val altitude = filter.currentState.upMeters.takeIf { filter.hasAltitude && it.isFinite() }
@@ -748,11 +768,16 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
                 originalGpsLatitude = gpsLat, originalGpsLongitude = gpsLon,
                 originalGpsSpeedMps = gpsSpeed, originalGpsBearingRadians = gpsBearing,
                 originalGpsAccuracyMeters = gpsAccuracy, originalGpsAltitudeMeters = gpsAltitude,
+                gpsMeasurementTimeMs = gpsMeasurementTimeMs,
                 gpsMeasurementElapsedMs = gpsMeasurementElapsedMs,
+                gpsMeasurementElapsedNanos = gpsMeasurementElapsedNanos,
                 gpsReplayRunId = gpsReplayRunId,
                 isGpsUpdate = isGpsUpdate,
                 altitudeEpoch = altitudeEpoch,
+                inMotion = inMotion,
+                steps = steps,
                 isMock = mockRunning
+
             )
             // Weiches Snapping nur für die Kartendarstellung, der Filter bleibt unberührt
             referenceTrail?.let { trail ->
@@ -775,7 +800,9 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
                 "originalGpsBearingRadians" to gpsBearing,
                 "originalGpsAccuracyMeters" to gpsAccuracy,
                 "originalGpsAltitudeMeters" to gpsAltitude,
+                "gpsMeasurementTimeMs" to gpsMeasurementTimeMs,
                 "gpsMeasurementElapsedMs" to gpsMeasurementElapsedMs,
+                "gpsMeasurementElapsedNanos" to gpsMeasurementElapsedNanos,
                 "gpsReplayRunId" to gpsReplayRunId,
                 "altitudeEpoch" to altitudeEpoch,
                 "isMock" to mockRunning,
@@ -789,6 +816,8 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
             }
         }
     }
+
+    // ---- Debug-Mock -------------------------------------------------------
 
     /**
      * Spielt GPX-Punkte durch denselben Pfad wie echtes GPS ab.
@@ -820,7 +849,6 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
 
         val count = data.size / 4
         val rnd = java.util.Random(42)
-        var simTimeMs = System.currentTimeMillis()
         val elapsedStartNs = SystemClock.elapsedRealtimeNanos()
         var simElapsedMs = 0L
         var index = 0
@@ -840,7 +868,6 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
                 val lon0 = data[index * 4 + 1]
                 val ele0 = data[index * 4 + 2]
                 val dtMs = if (index == 0) 0L else data[index * 4 + 3].toLong()
-                simTimeMs += dtMs
                 simElapsedMs += dtMs
 
                 // IMU-Ersatz: Zeit im Filter fortschreiben, in Teilschritten < 1 s
@@ -869,20 +896,18 @@ class GPSFusionForegroundServiceEnergySaver : Service(), SensorEventListener {
                 prevLat = lat0
                 prevLon = lon0
 
-                val noisyLat = lat0 + rnd.nextGaussian() * posNoiseMeters / 111_320.0
-                val noisyLon = lon0 + rnd.nextGaussian() * posNoiseMeters /
-                        (111_320.0 * Math.cos(Math.toRadians(lat0)))
                 val noisyAlt = ele0 + (rnd.nextDouble() * 2 - 1) * altNoiseMeters
-
-                val loc = Location("mock")
-                loc.latitude = noisyLat
-                loc.longitude = noisyLon
-                if (noisyAlt.isFinite()) loc.altitude = noisyAlt
-                loc.accuracy = 5f
-                loc.speed = mockSpeed
-                if (!mockBearing.isNaN()) loc.bearing = mockBearing
-                loc.time = simTimeMs
-                loc.elapsedRealtimeNanos = elapsedStartNs + simElapsedMs * 1_000_000L
+                val loc = Location("mock").apply {
+                    latitude = lat0 + rnd.nextGaussian() * posNoiseMeters / 111_320.0
+                    longitude = lon0 + rnd.nextGaussian() * posNoiseMeters /
+                            (111_320.0 * cos(Math.toRadians(lat0)))
+                    if (noisyAlt.isFinite()) altitude = noisyAlt
+                    accuracy = 5f
+                    speed = mockSpeed
+                    if (!mockBearing.isNaN()) bearing = mockBearing
+                    elapsedRealtimeNanos = elapsedStartNs + simElapsedMs * 1_000_000L
+                    time = wallOffsetMs + elapsedRealtimeNanos / 1_000_000L
+                }
                 processLocation(loc)
 
                 index++

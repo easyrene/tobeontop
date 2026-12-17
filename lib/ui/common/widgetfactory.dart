@@ -79,7 +79,7 @@ class WidgetFactory {
   }
 
   static Widget createLoadingWidget() {
-    return SpinKitWanderingCubes(
+    return const SpinKitWanderingCubes(
                 color: Colors.lightBlue,
                 size: 70.0,
                 duration: const Duration(milliseconds: 1200),
